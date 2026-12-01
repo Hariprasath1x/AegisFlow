@@ -39,3 +39,5 @@ SERVICE_KEY = os.getenv(
     "dev-service-key"
 )
 
+ENABLE_M3_ADMISSION = os.getenv("ENABLE_M3_ADMISSION", "false").lower() in {"1", "true", "yes"}
+

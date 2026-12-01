@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, Protocol, Sequence
 from uuid import UUID
 from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
+from aegis_ml.features import definitions as D
 from ingestion.schemas import TransactionIn
 
 
@@ -49,6 +51,27 @@ class DuplicateExternalRefError(Exception):
     def __init__(self, error_code: str = "ERR_EXTERNAL_REF_CONFLICT") -> None:
         self.error_code = error_code
         super().__init__(f"External reference conflict ({error_code})")
+
+
+class CurrencyMismatchError(Exception):
+    """Raised when TransactionIn.currency does not match the account's immutable single currency."""
+
+    def __init__(self, expected: str, got: str) -> None:
+        self.expected = expected
+        self.got = got
+        super().__init__(f"Currency mismatch: account currency is {expected!r}, got {got!r}")
+
+
+@dataclass(frozen=True)
+class AdmissionResult:
+    """Result of an idempotent Phase 2 transaction admission."""
+
+    inserted: bool
+    txn_id: UUID
+    account_id: UUID
+    admission_seq: int | None
+    amount_minor: int
+    projection_status: str
 
 
 def _safe_device_uuid(raw: str | None) -> UUID | None:
@@ -260,10 +283,8 @@ class PgStore:
                         channel=stored_channel,
                     )
 
-    def store(self, t: TransactionIn) -> bool:
-        """Atomically insert transaction row and upsert entity edges in one DB transaction."""
-        edge_list = edges_for(t)
-
+    def _build_insert_stmt_and_params(self, t: TransactionIn) -> tuple[Any, dict[str, Any]]:
+        """Build the dialect-compatible transactions INSERT statement and parameters."""
         if t.channel == "transfer":
             dest_acc_id = t.counterparty_id
             m1_cp_id = None
@@ -283,7 +304,7 @@ class PgStore:
                 ON CONFLICT (id) DO NOTHING
                 RETURNING id;
             """)
-            params = {
+            params: dict[str, Any] = {
                 "id": t.id,
                 "ts": t.ts,
                 "account_id": t.account_id,
@@ -295,129 +316,287 @@ class PgStore:
                 "currency": t.currency,
                 "channel": t.channel,
             }
-        else:
-            if self._has_dest_account:
-                stmt = text("""
-                    INSERT INTO transactions (
-                        txn_id, occurred_at, account_id, destination_account_id, counterparty_id,
-                        merchant_id, device_id, ip_id, amount, currency, channel, direction,
-                        external_ref, raw_payload
-                    ) VALUES (
-                        :id, :ts, :account_id, :dest_acc_id, :counterparty_id,
-                        :merchant_id, :device_id, :ip_id, :amount, :currency, :channel, NULL,
-                        :external_ref, CAST(:raw_payload AS jsonb)
-                    )
-                    ON CONFLICT (txn_id) DO NOTHING
-                    RETURNING txn_id;
-                """)
-                params = {
-                    "id": t.id,
+            return stmt, params
+
+        if self._has_dest_account:
+            stmt = text("""
+                INSERT INTO transactions (
+                    txn_id, occurred_at, account_id, destination_account_id, counterparty_id,
+                    merchant_id, device_id, ip_id, amount, currency, channel, direction,
+                    external_ref, raw_payload
+                ) VALUES (
+                    :id, :ts, :account_id, :dest_acc_id, :counterparty_id,
+                    :merchant_id, :device_id, :ip_id, :amount, :currency, :channel, NULL,
+                    :external_ref, CAST(:raw_payload AS jsonb)
+                )
+                ON CONFLICT (txn_id) DO NOTHING
+                RETURNING txn_id;
+            """)
+            params = {
+                "id": t.id,
+                "ts": t.ts,
+                "account_id": t.account_id,
+                "dest_acc_id": dest_acc_id,
+                "counterparty_id": m1_cp_id,
+                "merchant_id": t.merchant_id,
+                "device_id": str(t.device_id) if t.device_id else None,
+                "ip_id": t.ip_id,
+                "amount": t.amount,
+                "currency": t.currency,
+                "channel": t.channel,
+                "external_ref": str(t.id),
+                "raw_payload": t.model_dump_json(),
+            }
+            return stmt, params
+
+        stmt = text("""
+            INSERT INTO transactions (
+                txn_id, occurred_at, account_id, counterparty_id,
+                device_id, amount, currency, channel, direction, external_ref, raw_payload
+            ) VALUES (
+                :id, :ts, :account_id, :counterparty_id,
+                :device_id, :amount, :currency, :channel, 'debit', :external_ref, CAST(:raw_payload AS jsonb)
+            )
+            ON CONFLICT (txn_id) DO NOTHING
+            RETURNING txn_id;
+        """)
+        params = {
+            "id": t.id,
+            "ts": t.ts,
+            "account_id": t.account_id,
+            "counterparty_id": t.counterparty_id,
+            "device_id": str(t.device_id) if t.device_id else None,
+            "amount": t.amount,
+            "currency": t.currency,
+            "channel": t.channel,
+            "external_ref": str(t.id),
+            "raw_payload": t.model_dump_json(),
+        }
+        return stmt, params
+
+    @staticmethod
+    def _upsert_edges(conn: Any, t: TransactionIn, edge_list: list[tuple[str, str, str, str, str]]) -> None:
+        """Upsert entity edges for a newly inserted transaction."""
+        if not edge_list:
+            return
+        upsert_edge_stmt = text("""
+            INSERT INTO entity_edges (
+                src_type, src_id, dst_type, dst_id, edge_type,
+                weight, first_seen_at, last_seen_at, properties
+            ) VALUES (
+                :src_type, :src_id, :dst_type, :dst_id, :edge_type,
+                1.0, :ts, :ts, '{}'::jsonb
+            )
+            ON CONFLICT (src_type, src_id, dst_type, dst_id, edge_type)
+            DO UPDATE SET
+                weight = entity_edges.weight + 1.0,
+                last_seen_at = GREATEST(entity_edges.last_seen_at, EXCLUDED.last_seen_at);
+        """)
+        for st, si, dt, di, et in edge_list:
+            conn.execute(
+                upsert_edge_stmt,
+                {
+                    "src_type": st,
+                    "src_id": si,
+                    "dst_type": dt,
+                    "dst_id": di,
+                    "edge_type": et,
                     "ts": t.ts,
-                    "account_id": t.account_id,
-                    "dest_acc_id": dest_acc_id,
-                    "counterparty_id": m1_cp_id,
-                    "merchant_id": t.merchant_id,
-                    "device_id": str(t.device_id) if t.device_id else None,
-                    "ip_id": t.ip_id,
-                    "amount": t.amount,
-                    "currency": t.currency,
-                    "channel": t.channel,
-                    "external_ref": str(t.id),
-                    "raw_payload": t.model_dump_json(),
-                }
-            else:
-                stmt = text("""
-                    INSERT INTO transactions (
-                        txn_id, occurred_at, account_id, counterparty_id,
-                        device_id, amount, currency, channel, direction, external_ref, raw_payload
-                    ) VALUES (
-                        :id, :ts, :account_id, :counterparty_id,
-                        :device_id, :amount, :currency, :channel, 'debit', :external_ref, CAST(:raw_payload AS jsonb)
-                    )
-                    ON CONFLICT (txn_id) DO NOTHING
-                    RETURNING txn_id;
-                """)
-                params = {
-                    "id": t.id,
-                    "ts": t.ts,
-                    "account_id": t.account_id,
-                    "counterparty_id": t.counterparty_id,
-                    "device_id": str(t.device_id) if t.device_id else None,
-                    "amount": t.amount,
-                    "currency": t.currency,
-                    "channel": t.channel,
-                    "external_ref": str(t.id),
-                    "raw_payload": t.model_dump_json(),
-                }
+                },
+            )
+
+    @staticmethod
+    def _translate_integrity_error(exc: IntegrityError) -> None:
+        """Translate known PostgreSQL SQLSTATE codes into domain exceptions or re-raise."""
+        orig = getattr(exc, "orig", None)
+        sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
+        diag = getattr(orig, "diag", None)
+        constraint_name = getattr(diag, "constraint_name", None)
+
+        if sqlstate == "23503":
+            raise UnknownEntity("Foreign key constraint violated.") from exc
+
+        if sqlstate == "23505" and constraint_name == "transactions_external_ref_key":
+            raise DuplicateExternalRefError(error_code="ERR_EXTERNAL_REF_CONFLICT")
+
+        raise exc
+
+    def store(self, t: TransactionIn) -> bool:
+        """Atomically insert transaction row and upsert entity edges in one DB transaction."""
+        edge_list = edges_for(t)
+        stmt, params = self._build_insert_stmt_and_params(t)
 
         try:
             with self.engine.begin() as conn:
                 res = conn.execute(stmt, params).scalar_one_or_none()
                 inserted = res is not None
-
-                # Critical D6 requirement: Upsert edges ONLY if transaction was newly inserted
-                if inserted and edge_list:
-                    upsert_edge_stmt = text("""
-                        INSERT INTO entity_edges (
-                            src_type, src_id, dst_type, dst_id, edge_type,
-                            weight, first_seen_at, last_seen_at, properties
-                        ) VALUES (
-                            :src_type, :src_id, :dst_type, :dst_id, :edge_type,
-                            1.0, :ts, :ts, '{}'::jsonb
-                        )
-                        ON CONFLICT (src_type, src_id, dst_type, dst_id, edge_type)
-                        DO UPDATE SET
-                            weight = entity_edges.weight + 1.0,
-                            last_seen_at = GREATEST(entity_edges.last_seen_at, EXCLUDED.last_seen_at);
-                    """)
-                    for st, si, dt, di, et in edge_list:
-                        conn.execute(
-                            upsert_edge_stmt,
-                            {
-                                "src_type": st,
-                                "src_id": si,
-                                "dst_type": dt,
-                                "dst_id": di,
-                                "edge_type": et,
-                                "ts": t.ts,
-                            },
-                        )
-
+                if inserted:
+                    self._upsert_edges(conn, t, edge_list)
                 return inserted
-
         except IntegrityError as exc:
-            orig = getattr(exc, "orig", None)
-            sqlstate = getattr(orig, "sqlstate", None) or getattr(orig, "pgcode", None)
-            diag = getattr(orig, "diag", None)
-            constraint_name = getattr(diag, "constraint_name", None)
+            self._translate_integrity_error(exc)
+            raise  # unreachable; satisfies type checker
 
-            # 1. Foreign key violation (SQLSTATE 23503) — classified by SQLSTATE only,
-            #    never by str(exc) message content which could expose raw database text.
-            if sqlstate == "23503":
-                raise UnknownEntity("Foreign key constraint violated.") from exc
+    def admit_event(self, t: TransactionIn) -> AdmissionResult:
+        """Execute ADR-0006 Phase 2 atomic admission, deduplication, currency check, and sequencing.
 
-            # 2. Section 5 requirement: Diagnostic-only constraint identification for external_ref
-            if sqlstate == "23505":
-                if constraint_name == "transactions_external_ref_key":
-                    raise DuplicateExternalRefError(error_code="ERR_EXTERNAL_REF_CONFLICT")
-                # Unrelated unique constraint or absent diagnostic: fail closed and re-raise IntegrityError
-                raise
+        1. Validate exact-cent amount_minor via D.amount_minor(t.amount).
+        2. Validate account_id existence and immutable single-currency (e=2) in accounts.
+        3. Serialize per account via account_behavioral_state INSERT ON CONFLICT + SELECT FOR UPDATE.
+        4. Insert transactions (ON CONFLICT DO NOTHING) and entity_edges; on duplicate txn_id,
+           return existing ledger sequence without incrementing next_admission_seq.
+        5. On new admission, atomically increment next_admission_seq (+1) and insert
+           behavioral_projection_ledger row in the same PostgreSQL transaction.
+        """
+        amount_minor = D.amount_minor(t.amount)
+        edge_list = edges_for(t)
+        stmt, params = self._build_insert_stmt_and_params(t)
 
-            # Re-raise any other unexpected integrity errors (e.g. check constraints)
-            raise
+        try:
+            with self.engine.begin() as conn:
+                acct_currency = conn.execute(
+                    text("SELECT currency FROM accounts WHERE account_id = :account_id;"),
+                    {"account_id": t.account_id},
+                ).scalar_one_or_none()
+                if acct_currency is None:
+                    raise UnknownEntity("Unknown account_id.")
+
+                normalized_acct_currency = acct_currency.strip()
+                if normalized_acct_currency != t.currency:
+                    raise CurrencyMismatchError(expected=normalized_acct_currency, got=t.currency)
+
+                conn.execute(
+                    text(
+                        "INSERT INTO account_behavioral_state (account_id) "
+                        "VALUES (:account_id) ON CONFLICT (account_id) DO NOTHING;"
+                    ),
+                    {"account_id": t.account_id},
+                )
+                conn.execute(
+                    text(
+                        "SELECT account_id FROM account_behavioral_state "
+                        "WHERE account_id = :account_id FOR UPDATE;"
+                    ),
+                    {"account_id": t.account_id},
+                ).one()
+
+                res = conn.execute(stmt, params).scalar_one_or_none()
+                inserted = res is not None
+
+                if not inserted:
+                    existing = conn.execute(
+                        text(
+                            "SELECT admission_seq, projection_status "
+                            "FROM behavioral_projection_ledger "
+                            "WHERE txn_id = :txn_id;"
+                        ),
+                        {"txn_id": t.id},
+                    ).mappings().one_or_none()
+                    return AdmissionResult(
+                        inserted=False,
+                        txn_id=t.id,
+                        account_id=t.account_id,
+                        admission_seq=int(existing["admission_seq"]) if existing else None,
+                        amount_minor=amount_minor,
+                        projection_status=str(existing["projection_status"]) if existing else "LEGACY",
+                    )
+
+                self._upsert_edges(conn, t, edge_list)
+
+                seq = int(
+                    conn.execute(
+                        text(
+                            "UPDATE account_behavioral_state "
+                            "SET next_admission_seq = next_admission_seq + 1, updated_at = NOW() "
+                            "WHERE account_id = :account_id "
+                            "RETURNING next_admission_seq;"
+                        ),
+                        {"account_id": t.account_id},
+                    ).scalar_one()
+                )
+
+                conn.execute(
+                    text(
+                        "INSERT INTO behavioral_projection_ledger ("
+                        "    txn_id, account_id, occurred_at, admission_seq, amount_minor, projection_status"
+                        ") VALUES ("
+                        "    :txn_id, :account_id, :occurred_at, :admission_seq, :amount_minor, 'DEFERRED_ASSIGNMENT'"
+                        ");"
+                    ),
+                    {
+                        "txn_id": t.id,
+                        "account_id": t.account_id,
+                        "occurred_at": t.ts,
+                        "admission_seq": seq,
+                        "amount_minor": amount_minor,
+                    },
+                )
+
+                return AdmissionResult(
+                    inserted=True,
+                    txn_id=t.id,
+                    account_id=t.account_id,
+                    admission_seq=seq,
+                    amount_minor=amount_minor,
+                    projection_status="DEFERRED_ASSIGNMENT",
+                )
+        except IntegrityError as exc:
+            self._translate_integrity_error(exc)
+            raise  # unreachable; satisfies type checker
 
 
 class MemoryStore:
     """In-memory test double for transaction and entity-edge persistence."""
 
-    def __init__(self, known_accounts: Sequence[UUID | str] | None = None):
+    def __init__(
+        self,
+        known_accounts: Sequence[UUID | str] | None = None,
+        account_currencies: dict[str, str] | None = None,
+    ):
         self.known_accounts: set[str] = (
             {str(a) for a in known_accounts} if known_accounts is not None else set()
+        )
+        self.account_currencies: dict[str, str] = (
+            {str(k): v for k, v in account_currencies.items()} if account_currencies else {}
         )
         self.transactions: dict[UUID, TransactionIn] = {}
         self.edges: dict[tuple[str, str, str, str, str], float] = {}
         self.edge_timestamps: dict[tuple[str, str, str, str, str], tuple[datetime, datetime]] = {}
+        self.admission_seqs: dict[str, int] = {}
+        self.ledger: dict[UUID, AdmissionResult] = {}
         self._healthy: bool = True
+
+    def admit_event(self, t: TransactionIn) -> AdmissionResult:
+        """In-memory Phase 2 admission double matching PgStore.admit_event."""
+        amount_minor = D.amount_minor(t.amount)
+        acct_key = str(t.account_id)
+        if acct_key in self.account_currencies and self.account_currencies[acct_key] != t.currency:
+            raise CurrencyMismatchError(expected=self.account_currencies[acct_key], got=t.currency)
+
+        inserted = self.store(t)
+        if not inserted:
+            existing = self.ledger.get(t.id)
+            return AdmissionResult(
+                inserted=False,
+                txn_id=t.id,
+                account_id=t.account_id,
+                admission_seq=existing.admission_seq if existing else None,
+                amount_minor=amount_minor,
+                projection_status=existing.projection_status if existing else "LEGACY",
+            )
+
+        seq = self.admission_seqs.get(acct_key, 0) + 1
+        self.admission_seqs[acct_key] = seq
+        res = AdmissionResult(
+            inserted=True,
+            txn_id=t.id,
+            account_id=t.account_id,
+            admission_seq=seq,
+            amount_minor=amount_minor,
+            projection_status="DEFERRED_ASSIGNMENT",
+        )
+        self.ledger[t.id] = res
+        return res
 
     def set_healthy(self, healthy: bool) -> None:
         """Control simulated health for readiness testing."""

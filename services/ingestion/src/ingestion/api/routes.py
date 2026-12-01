@@ -19,6 +19,7 @@ import redis
 from ingestion import config, deps, online_features
 from ingestion.locks import account_lock
 from ingestion.persistence import (
+    CurrencyMismatchError,
     UnknownEntity,
     DuplicateExternalRefError,
     LegacyReconstructionError,
@@ -91,7 +92,16 @@ def ingest_transaction(
     # 2. Persist in database
     store = deps.store()
     try:
-        inserted = store.store(t)
+        if config.ENABLE_M3_ADMISSION and hasattr(store, "admit_event"):
+            inserted = store.admit_event(t).inserted
+        else:
+            inserted = store.store(t)
+    except CurrencyMismatchError as exc:
+        TRANSACTIONS_TOTAL.labels(result="currency_mismatch").inc()
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"Currency mismatch: account requires {exc.expected}, received {exc.got}.",
+        )
     except UnknownEntity:
         TRANSACTIONS_TOTAL.labels(result="unknown_entity").inc()
         raise HTTPException(
