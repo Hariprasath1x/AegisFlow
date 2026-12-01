@@ -20,6 +20,7 @@ from ingestion import config, deps, online_features
 from ingestion.locks import account_lock
 from ingestion.persistence import (
     CurrencyMismatchError,
+    DuplicateTransactionConflictError,
     UnknownEntity,
     DuplicateExternalRefError,
     LegacyReconstructionError,
@@ -107,6 +108,11 @@ def ingest_transaction(
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail="Unknown entity reference: transaction references a non-existent account or counterparty.",
+        )
+    except DuplicateTransactionConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=exc.detail,
         )
     except DuplicateExternalRefError as exc:
         logger.warning(

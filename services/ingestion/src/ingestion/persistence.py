@@ -12,7 +12,7 @@ from sqlalchemy import Engine, create_engine, inspect, text
 from sqlalchemy.exc import IntegrityError
 
 from aegis_ml.features import definitions as D
-from ingestion.schemas import TransactionIn
+from ingestion.schemas import TransactionIn, compare_canonical_fields
 
 
 _M2_CHANNELS: frozenset[str] = frozenset({"card", "transfer", "wallet"})
@@ -51,6 +51,14 @@ class DuplicateExternalRefError(Exception):
     def __init__(self, error_code: str = "ERR_EXTERNAL_REF_CONFLICT") -> None:
         self.error_code = error_code
         super().__init__(f"External reference conflict ({error_code})")
+
+
+class DuplicateTransactionConflictError(Exception):
+    """Raised when an existing txn_id is re-submitted with a different account_id or conflicting canonical fields."""
+
+    def __init__(self, detail: str = "Transaction ID already exists with conflicting identity or payload") -> None:
+        self.detail = detail
+        super().__init__(detail)
 
 
 class CurrencyMismatchError(Exception):
@@ -172,116 +180,89 @@ class PgStore:
         Raises LegacyReconstructionError subclasses if stored data is incompatible with M2.
         """
         with self.engine.connect() as conn:
-            if not self._has_m1_cols:
-                stmt = text("""
-                    SELECT id, ts, account_id, counterparty_id, merchant_id,
-                           device_id, ip_id, amount, currency, channel
-                    FROM transactions
-                    WHERE id = :id;
-                """)
-                row = conn.execute(stmt, {"id": txn_id}).mappings().one_or_none()
-                if row is None:
-                    return None
-                occurred = row["ts"] if row["ts"].tzinfo else row["ts"].replace(tzinfo=timezone.utc)
-                raw_currency = (row["currency"] or "").strip()
-                if not re.fullmatch(r"^[A-Z]{3}$", raw_currency):
-                    raise LegacyTransactionError(field="currency", error_code="ERR_LEGACY_CURRENCY")
-                stored_channel = row["channel"]
-                if stored_channel not in _M2_CHANNELS:
-                    raise LegacyTransactionError(field="channel", error_code="ERR_LEGACY_CHANNEL")
-                safe_device = _safe_device_uuid(str(row["device_id"]) if row["device_id"] else None)
-                return TransactionIn(
-                    id=row["id"],
-                    ts=occurred,
-                    account_id=row["account_id"],
-                    counterparty_id=row["counterparty_id"],
-                    merchant_id=row["merchant_id"],
-                    device_id=safe_device,
-                    ip_id=row["ip_id"],
-                    amount=row["amount"],
-                    currency=raw_currency,
-                    channel=stored_channel,
-                )
-            else:
-                if self._has_dest_account:
-                    stmt = text("""
-                        SELECT txn_id, occurred_at, account_id, destination_account_id, counterparty_id,
-                               merchant_id, device_id, ip_id, amount, currency, channel
-                        FROM transactions
-                        WHERE txn_id = :id;
-                    """)
-                    row = conn.execute(stmt, {"id": txn_id}).mappings().one_or_none()
-                    if row is None:
-                        return None
+            return self._fetch_transaction(conn, txn_id)
 
-                    stored_channel = row["channel"]
-                    if stored_channel not in _M2_CHANNELS:
-                        raise LegacyTransactionError(field="channel", error_code="ERR_LEGACY_CHANNEL")
+    def _fetch_transaction(self, conn: Any, txn_id: UUID) -> TransactionIn | None:
+        """Fetch and reconstruct canonical TransactionIn on an active database connection."""
+        if not self._has_m1_cols:
+            stmt = text("""
+                SELECT id, ts, account_id, counterparty_id, merchant_id,
+                       device_id, ip_id, amount, currency, channel
+                FROM transactions
+                WHERE id = :id;
+            """)
+            row = conn.execute(stmt, {"id": txn_id}).mappings().one_or_none()
+            if row is None:
+                return None
+            occurred = row["ts"] if row["ts"].tzinfo else row["ts"].replace(tzinfo=timezone.utc)
+            raw_currency = (row["currency"] or "").strip()
+            if not re.fullmatch(r"^[A-Z]{3}$", raw_currency):
+                raise LegacyTransactionError(field="currency", error_code="ERR_LEGACY_CURRENCY")
+            stored_channel = row["channel"]
+            if stored_channel not in _M2_CHANNELS:
+                raise LegacyTransactionError(field="channel", error_code="ERR_LEGACY_CHANNEL")
+            safe_device = _safe_device_uuid(str(row["device_id"]) if row["device_id"] else None)
+            return TransactionIn(
+                id=row["id"],
+                ts=occurred,
+                account_id=row["account_id"],
+                counterparty_id=row["counterparty_id"],
+                merchant_id=row["merchant_id"],
+                device_id=safe_device,
+                ip_id=row["ip_id"],
+                amount=row["amount"],
+                currency=raw_currency,
+                channel=stored_channel,
+            )
 
-                    safe_device = _safe_device_uuid(row["device_id"])
+        if self._has_dest_account:
+            stmt = text("""
+                SELECT txn_id, occurred_at, account_id, destination_account_id, counterparty_id,
+                       merchant_id, device_id, ip_id, amount, currency, channel
+                FROM transactions
+                WHERE txn_id = :id;
+            """)
+        else:
+            stmt = text("""
+                SELECT txn_id, occurred_at, account_id, counterparty_id,
+                       device_id, amount, currency, channel
+                FROM transactions
+                WHERE txn_id = :id;
+            """)
 
-                    occurred = row["occurred_at"]
-                    if occurred.tzinfo is None:
-                        occurred = occurred.replace(tzinfo=timezone.utc)
+        row = conn.execute(stmt, {"id": txn_id}).mappings().one_or_none()
+        if row is None:
+            return None
 
-                    raw_currency = (row["currency"] or "").strip()
-                    if not re.fullmatch(r"^[A-Z]{3}$", raw_currency):
-                        raise LegacyTransactionError(field="currency", error_code="ERR_LEGACY_CURRENCY")
+        stored_channel = row["channel"]
+        if stored_channel not in _M2_CHANNELS:
+            raise LegacyTransactionError(field="channel", error_code="ERR_LEGACY_CHANNEL")
 
-                    wire_counterparty = (
-                        row["destination_account_id"] if stored_channel == "transfer"
-                        else row["counterparty_id"]
-                    )
+        safe_device = _safe_device_uuid(row["device_id"])
+        occurred = row["occurred_at"]
+        if occurred.tzinfo is None:
+            occurred = occurred.replace(tzinfo=timezone.utc)
 
-                    return TransactionIn(
-                        id=row["txn_id"],
-                        ts=occurred,
-                        account_id=row["account_id"],
-                        counterparty_id=wire_counterparty,
-                        merchant_id=row["merchant_id"],
-                        device_id=safe_device,
-                        ip_id=row["ip_id"],
-                        amount=row["amount"],
-                        currency=raw_currency,
-                        channel=stored_channel,
-                    )
-                else:
-                    stmt = text("""
-                        SELECT txn_id, occurred_at, account_id, counterparty_id,
-                               device_id, amount, currency, channel
-                        FROM transactions
-                        WHERE txn_id = :id;
-                    """)
-                    row = conn.execute(stmt, {"id": txn_id}).mappings().one_or_none()
-                    if row is None:
-                        return None
+        raw_currency = (row["currency"] or "").strip()
+        if not re.fullmatch(r"^[A-Z]{3}$", raw_currency):
+            raise LegacyTransactionError(field="currency", error_code="ERR_LEGACY_CURRENCY")
 
-                    stored_channel = row["channel"]
-                    if stored_channel not in _M2_CHANNELS:
-                        raise LegacyTransactionError(field="channel", error_code="ERR_LEGACY_CHANNEL")
-
-                    safe_device = _safe_device_uuid(row["device_id"])
-
-                    occurred = row["occurred_at"]
-                    if occurred.tzinfo is None:
-                        occurred = occurred.replace(tzinfo=timezone.utc)
-
-                    raw_currency = (row["currency"] or "").strip()
-                    if not re.fullmatch(r"^[A-Z]{3}$", raw_currency):
-                        raise LegacyTransactionError(field="currency", error_code="ERR_LEGACY_CURRENCY")
-
-                    return TransactionIn(
-                        id=row["txn_id"],
-                        ts=occurred,
-                        account_id=row["account_id"],
-                        counterparty_id=row["counterparty_id"],
-                        merchant_id=None,
-                        device_id=safe_device,
-                        ip_id=None,
-                        amount=row["amount"],
-                        currency=raw_currency,
-                        channel=stored_channel,
-                    )
+        wire_counterparty = (
+            row["destination_account_id"] if (self._has_dest_account and stored_channel == "transfer")
+            else row["counterparty_id"]
+        )
+        return TransactionIn(
+            id=row["txn_id"],
+            ts=occurred,
+            account_id=row["account_id"],
+            counterparty_id=wire_counterparty,
+            merchant_id=row["merchant_id"] if self._has_dest_account else None,
+            device_id=safe_device,
+            ip_id=row["ip_id"] if self._has_dest_account else None,
+            amount=row["amount"],
+            currency=raw_currency,
+            channel=stored_channel,
+        )
 
     def _build_insert_stmt_and_params(self, t: TransactionIn) -> tuple[Any, dict[str, Any]]:
         """Build the dialect-compatible transactions INSERT statement and parameters."""
@@ -484,21 +465,48 @@ class PgStore:
                 inserted = res is not None
 
                 if not inserted:
-                    existing = conn.execute(
+                    existing_txn = self._fetch_transaction(conn, t.id)
+                    if existing_txn is None:
+                        raise RuntimeError("Transaction conflict detected but durable record could not be retrieved")
+                    if existing_txn.account_id != t.account_id:
+                        raise DuplicateTransactionConflictError(
+                            "Transaction ID already exists for a different account"
+                        )
+                    if not compare_canonical_fields(existing_txn, t):
+                        raise DuplicateTransactionConflictError(
+                            "Transaction ID already exists with conflicting payload"
+                        )
+
+                    existing_ledger = conn.execute(
                         text(
-                            "SELECT admission_seq, projection_status "
+                            "SELECT account_id, admission_seq, amount_minor, projection_status "
                             "FROM behavioral_projection_ledger "
                             "WHERE txn_id = :txn_id;"
                         ),
                         {"txn_id": t.id},
                     ).mappings().one_or_none()
+
+                    if existing_ledger is not None:
+                        if existing_ledger["account_id"] != existing_txn.account_id:
+                            raise DuplicateTransactionConflictError(
+                                "Behavioral ledger account_id mismatch for existing transaction"
+                            )
+                        return AdmissionResult(
+                            inserted=False,
+                            txn_id=existing_txn.id,
+                            account_id=existing_txn.account_id,
+                            admission_seq=int(existing_ledger["admission_seq"]),
+                            amount_minor=int(existing_ledger["amount_minor"]),
+                            projection_status=str(existing_ledger["projection_status"]),
+                        )
+
                     return AdmissionResult(
                         inserted=False,
-                        txn_id=t.id,
-                        account_id=t.account_id,
-                        admission_seq=int(existing["admission_seq"]) if existing else None,
-                        amount_minor=amount_minor,
-                        projection_status=str(existing["projection_status"]) if existing else "LEGACY",
+                        txn_id=existing_txn.id,
+                        account_id=existing_txn.account_id,
+                        admission_seq=None,
+                        amount_minor=D.amount_minor(existing_txn.amount),
+                        projection_status="LEGACY",
                     )
 
                 self._upsert_edges(conn, t, edge_list)
@@ -575,14 +583,36 @@ class MemoryStore:
 
         inserted = self.store(t)
         if not inserted:
-            existing = self.ledger.get(t.id)
+            existing_txn = self.transactions.get(t.id)
+            if existing_txn is None:
+                raise RuntimeError("Transaction conflict detected but durable record could not be retrieved")
+            if existing_txn.account_id != t.account_id:
+                raise DuplicateTransactionConflictError(
+                    "Transaction ID already exists for a different account"
+                )
+            if not compare_canonical_fields(existing_txn, t):
+                raise DuplicateTransactionConflictError(
+                    "Transaction ID already exists with conflicting payload"
+                )
+
+            existing_ledger = self.ledger.get(t.id)
+            if existing_ledger is not None:
+                return AdmissionResult(
+                    inserted=False,
+                    txn_id=existing_txn.id,
+                    account_id=existing_txn.account_id,
+                    admission_seq=existing_ledger.admission_seq,
+                    amount_minor=existing_ledger.amount_minor,
+                    projection_status=existing_ledger.projection_status,
+                )
+
             return AdmissionResult(
                 inserted=False,
-                txn_id=t.id,
-                account_id=t.account_id,
-                admission_seq=existing.admission_seq if existing else None,
-                amount_minor=amount_minor,
-                projection_status=existing.projection_status if existing else "LEGACY",
+                txn_id=existing_txn.id,
+                account_id=existing_txn.account_id,
+                admission_seq=None,
+                amount_minor=D.amount_minor(existing_txn.amount),
+                projection_status="LEGACY",
             )
 
         seq = self.admission_seqs.get(acct_key, 0) + 1
