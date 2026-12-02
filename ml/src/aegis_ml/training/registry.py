@@ -59,6 +59,7 @@ def register_candidate(
     client: MlflowClient | None = None,
     model_name: str | None = None,
     frequency_encoding: dict[str, Any] | None = None,
+    metadata: dict[str, Any] | None = None,
 ) -> Decision:
     """Log the model plus its calibrator and column order as one artifact, register
     it, and set the `challenger` alias. The calibrator travels WITH the model:
@@ -68,11 +69,16 @@ def register_candidate(
     client = client or MlflowClient()
 
     iso_model = getattr(calibrator, "iso", calibrator)
+    columns_payload: dict[str, Any] = {"feature_names": list(feature_names)}
+    if metadata:
+        for k, v in metadata.items():
+            if k != "feature_names":
+                columns_payload[k] = v
 
     def _log_artifacts() -> None:
         mlflow.sklearn.log_model(model, artifact_path="model")
         mlflow.sklearn.log_model(iso_model, artifact_path="calibrator")
-        mlflow.log_dict({"feature_names": list(feature_names)}, "model/columns.json")
+        mlflow.log_dict(columns_payload, "model/columns.json")
         if frequency_encoding is not None:
             mlflow.log_dict(frequency_encoding, "model/frequency_encoding.json")
 
@@ -93,6 +99,10 @@ def register_candidate(
             client.set_model_version_tag(target_model, version, k, f"{v:.6f}")
         elif isinstance(v, int):
             client.set_model_version_tag(target_model, version, k, str(v))
+    if metadata:
+        for k, v in metadata.items():
+            if isinstance(v, (str, int, float)):
+                client.set_model_version_tag(target_model, version, k, str(v))
 
     champ = _alias_version(client, CHAMPION, model_name=target_model)
     if champ is None:

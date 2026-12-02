@@ -28,7 +28,16 @@ from ..evaluation.metrics import (
     pr_auc,
     recall_at_fpr,
 )
-from ..evaluation.reports import line_chart, write_report
+from ..evaluation.reports import clean_for_json, line_chart, write_report
+from ..features.prod_contract import (
+    FEATURE_SCHEMA_VERSION,
+    MVP_PROD_V2_CORE_FEATURES,
+    TRAINING_MANIFEST,
+    build_core_matrix,
+    fit_channel_encoder,
+    frequency_encoding_sha256,
+    prod_feature_manifest,
+)
 from ..models.calibration import Calibrator, expected_calibration_error, reliability
 from ..models.fraud_models import train_lightgbm, train_xgboost
 from .matrix import (
@@ -157,11 +166,29 @@ def prepare(params: dict[str, Any], df: pd.DataFrame | None = None) -> dict[str,
 
     # Fit frequency encoder exclusively on the fitting partition (first cut_val rows)
     train_fit = train.iloc[:cut_val]
-    _, mapping = encode_categoricals(train_fit)
+    entity_col = params.get(
+        "entity_column",
+        "benchmark_entity_id" if "benchmark_entity_id" in df.columns else "account_id",
+    )
+    active_only = params.get("active_features_only", False)
+    manifest_name = params.get("feature_manifest")
 
-    # Build feature matrices preserving historical context across train and test
     combined = pd.concat([train, test]).sort_values("ts", kind="stable")
-    X_combined, _ = build(combined, mapping=mapping)
+    if manifest_name == FEATURE_SCHEMA_VERSION:
+        mapping = fit_channel_encoder(train_fit)
+        X_combined, _ = build_core_matrix(
+            combined,
+            mapping=mapping,
+            entity_column=entity_col,
+        )
+    else:
+        _, mapping = encode_categoricals(train_fit)
+        X_combined, _ = build(
+            combined,
+            mapping=mapping,
+            entity_column=entity_col,
+            active_only=active_only,
+        )
 
     X_train = X_combined.loc[train.index]
     X_test = X_combined.loc[test.index]
@@ -215,18 +242,43 @@ def main(argv: list[str] | None = None) -> int:
     """Run end-to-end training, calibration, evaluation, reporting, and gating."""
     ap = argparse.ArgumentParser()
     ap.add_argument("--params", default="params.yaml")
+    ap.add_argument("--manifest", choices=["default", FEATURE_SCHEMA_VERSION], default="default")
+    ap.add_argument("--out-dir", default=None)
     a = ap.parse_args(argv)
     params = yaml.safe_load(open(a.params))["fraud"]
-    OUT.mkdir(parents=True, exist_ok=True)
+    if a.manifest == FEATURE_SCHEMA_VERSION:
+        params["feature_manifest"] = FEATURE_SCHEMA_VERSION
+        out_dir = pathlib.Path(a.out_dir) if a.out_dir else (OUT / TRAINING_MANIFEST)
+    else:
+        out_dir = pathlib.Path(a.out_dir) if a.out_dir else OUT
+    out_dir.mkdir(parents=True, exist_ok=True)
     d = prepare(params)
     test, y_test = d["test"], d["y_test"]
-    base_scores = rules_baseline.score(test)
+    cols_to_add = [c for c in d["X_test"].columns if c not in test.columns]
+    enriched_test = pd.concat([test, d["X_test"][cols_to_add]], axis=1)
+    base_scores = rules_baseline.score(enriched_test)
     base = recall_at_fpr(y_test, base_scores, params["max_fpr"])
+
+    active_only = params.get("active_features_only", False)
+    if a.manifest == FEATURE_SCHEMA_VERSION:
+        manifest_meta = prod_feature_manifest()
+        f_names = list(MVP_PROD_V2_CORE_FEATURES)
+        freq_sha = frequency_encoding_sha256(d["mapping"])
+        reg_metadata: dict[str, Any] = {
+            "feature_schema_version": manifest_meta["feature_schema_version"],
+            "training_manifest": manifest_meta["training_manifest"],
+            "manifest_sha256": manifest_meta["manifest_sha256"],
+            "frequency_encoding_sha256": freq_sha,
+            "dataset_path": "data/processed/ieee_transactions.parquet",
+        }
+    else:
+        f_names = feature_names(active_only=active_only)
+        reg_metadata = {}
 
     with mlflow.start_run(run_name="fraud-champion-challenger") as run:
         mlflow.log_params({
             **{k: v for k, v in params.items() if not isinstance(v, dict)},
-            "features": len(feature_names()),
+            "features": len(f_names),
             "train_rows": len(d["X_fit"]),
             "val_rows": len(d["X_val"]),
             "cal_rows": len(d["X_cal"]),
@@ -252,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
             })
 
         champion = max(results, key=lambda n: results[n]["recall_at_1pct_fpr"])
+        test_probs = {n: results[n]["_probs"] for n in ("xgboost", "lightgbm")}
         r = results[champion]
         probs = r.pop("_probs")
         results[[n for n in results if n != champion][0]].pop("_probs", None)
@@ -360,9 +413,10 @@ def main(argv: list[str] | None = None) -> int:
         mlflow.log_artifact(report)
         payload = {
             "champion": champion,
-            "feature_names": feature_names(),
-            "categorical": CATEGORICAL,
+            "feature_names": f_names,
+            "categorical": ["channel"] if a.manifest == FEATURE_SCHEMA_VERSION else CATEGORICAL,
             "frequency_encoding": d["mapping"],
+            **reg_metadata,
             "results": {
                 n: {k: v for k, v in res.items() if k != "cost_curve"}
                 for n, res in results.items()
@@ -370,8 +424,28 @@ def main(argv: list[str] | None = None) -> int:
             "baseline": base,
             "disparate_impact": di,
         }
-        (OUT / "metrics.json").write_text(json.dumps(payload, indent=2, default=float))
-        mlflow.log_dict(payload, "model_meta.json")
+        cleaned_payload = clean_for_json(payload)
+        (out_dir / "metrics.json").write_text(json.dumps(cleaned_payload, indent=2))
+        mlflow.log_dict(cleaned_payload, "model_meta.json")
+
+        # Stage 3 Section 10: Retain diagnostic candidate models and outputs before gate evaluation
+        import joblib
+        joblib.dump(models["xgboost"], out_dir / "xgboost_model.joblib")
+        joblib.dump(calibrated["xgboost"], out_dir / "xgboost_calibrator.joblib")
+        joblib.dump(models["lightgbm"], out_dir / "lightgbm_model.joblib")
+        joblib.dump(calibrated["lightgbm"], out_dir / "lightgbm_calibrator.joblib")
+        np.save(out_dir / "probs_xgboost.npy", test_probs["xgboost"])
+        np.save(out_dir / "probs_lightgbm.npy", test_probs["lightgbm"])
+        np.save(out_dir / "y_test.npy", y_test)
+        (out_dir / "feature_names.json").write_text(json.dumps(f_names, indent=2))
+
+        try:
+            mlflow.sklearn.log_model(models["xgboost"], artifact_path="candidates/xgboost")
+            mlflow.sklearn.log_model(calibrated["xgboost"].iso, artifact_path="candidates/xgboost_calibrator")
+            mlflow.sklearn.log_model(models["lightgbm"], artifact_path="candidates/lightgbm")
+            mlflow.sklearn.log_model(calibrated["lightgbm"].iso, artifact_path="candidates/lightgbm_calibrator")
+        except Exception:
+            pass
 
         failed = [detail for ok, detail in gates if not ok]
         if failed:
@@ -384,8 +458,10 @@ def main(argv: list[str] | None = None) -> int:
                     run.info.run_id,
                     models[champion],
                     calibrated[champion],
-                    feature_names(),
+                    f_names,
                     r,
+                    frequency_encoding=d["mapping"],
+                    metadata=reg_metadata or None,
                 ).reason
             )
         else:
