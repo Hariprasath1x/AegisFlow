@@ -200,8 +200,86 @@ def compute_canonical_digest(
 
 
 # ============================================================================
-# Validate-Before-Mutate PUBLISH_GENERATION Lua (ADR-0006 Section 8.5, 8.7)
+# Atomic Generation Reservation & Validate-Before-Mutate Publication Lua
 # ============================================================================
+
+RESERVE_GENERATION_LUA: str = """
+local lock_key = KEYS[1]
+local ptr_key = KEYS[2]
+local meta_key = KEYS[3]
+-- KEYS[4..12]: feat, pending, pending_txns, readers, vel:1m, vel:1h, vel:24h, vel:7d, vel:30d
+
+local lock_token = ARGV[1]
+local expected_fencing_gen = tonumber(ARGV[2])
+local account_id = ARGV[3]
+local gen_id = ARGV[4]
+local source_ckpt_seq = ARGV[5]
+local expected_key_family = ARGV[6]
+local expected_pending_count = ARGV[7]
+local c1m = ARGV[8]
+local c1h = ARGV[9]
+local c24h = ARGV[10]
+local c7d = ARGV[11]
+local c30d = ARGV[12]
+local canonical_digest = ARGV[13]
+
+if not lock_token or lock_token == '' then
+    return {'err', 'INVALID_LOCK_TOKEN'}
+end
+if not expected_fencing_gen or expected_fencing_gen <= 0 then
+    return {'err', 'INVALID_FENCING_GEN'}
+end
+if not gen_id or gen_id == '' or not canonical_digest or canonical_digest == '' then
+    return {'err', 'INVALID_ARGUMENTS'}
+end
+
+if redis.call('GET', lock_key) ~= lock_token then
+    return {'err', 'LOCK_LOST'}
+end
+
+if redis.call('EXISTS', ptr_key) == 1 then
+    if redis.call('TYPE', ptr_key).ok ~= 'hash' then
+        return {'err', 'MISSING_OR_INVALID_PTR'}
+    end
+    local ptr_fencing = tonumber(redis.call('HGET', ptr_key, 'fencing_gen') or '')
+    if not ptr_fencing or ptr_fencing ~= expected_fencing_gen then
+        return {'err', 'STALE_FENCING_GEN'}
+    end
+    local cur_active = redis.call('HGET', ptr_key, 'active_gen') or ''
+    if cur_active == gen_id then
+        return {'err', 'GENERATION_ID_COLLISION'}
+    end
+end
+
+for i = 3, 12 do
+    if redis.call('EXISTS', KEYS[i]) == 1 then
+        return {'err', 'GENERATION_ID_COLLISION'}
+    end
+end
+
+local t = redis.call('TIME')
+local srv_now_ms = tostring(tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000))
+
+redis.call(
+    'HSET', meta_key,
+    'account_id', account_id,
+    'generation_id', gen_id,
+    'build_status', 'ALLOCATED',
+    'source_checkpoint_seq', source_ckpt_seq,
+    'source_fencing_gen', tostring(expected_fencing_gen),
+    'owner_token', lock_token,
+    'expected_key_family', expected_key_family,
+    'expected_pending_count', expected_pending_count,
+    'expected_zset_1m_count', c1m,
+    'expected_zset_1h_count', c1h,
+    'expected_zset_24h_count', c24h,
+    'expected_zset_7d_count', c7d,
+    'expected_zset_30d_count', c30d,
+    'canonical_digest', canonical_digest,
+    'created_at', srv_now_ms
+)
+return {'ok', gen_id}
+"""
 
 PUBLISH_GENERATION_LUA: str = """
 local lock_key = KEYS[1]
@@ -228,6 +306,9 @@ if not new_gen_id or new_gen_id == '' or not expected_digest or expected_digest 
 end
 if not expected_ckpt_seq or expected_ckpt_seq < 0 then
     return {'err', 'INVALID_CHECKPOINT_SEQ'}
+end
+if expected_prior_gen == new_gen_id then
+    return {'err', 'INVALID_PRIOR_GEN'}
 end
 
 -- 2. Lock & ptr preconditions
@@ -306,79 +387,80 @@ def _fetch_pg_generation_snapshot(
     account_id: UUID,
     expected_fencing_gen: int,
 ) -> dict[str, Any]:
-    """Read authoritative PostgreSQL state for generation materialization."""
-    with engine.connect() as conn:
-        state = conn.execute(
-            text(
-                "SELECT fencing_generation, checkpoint_seq, committed_ts, "
-                "       w_count, w_mean_minor, w_m2_minor, max_amt_minor "
-                "FROM account_behavioral_state "
-                "WHERE account_id = :account_id;"
-            ),
-            {"account_id": account_id},
-        ).mappings().one_or_none()
-        if state is None:
-            raise GenerationVerificationError(f"Missing account_behavioral_state for {account_id}")
-        if int(state["fencing_generation"]) != expected_fencing_gen:
-            raise RedisFenceError(
-                "STALE_FENCING_GEN",
-                f"PG fencing_generation={state['fencing_generation']} != expected={expected_fencing_gen}",
-            )
-
-        ckpt_seq = int(state["checkpoint_seq"])
-        committed_ts = state["committed_ts"]
-        committed_ts_us = datetime_to_epoch_us(committed_ts) if (ckpt_seq > 0 and committed_ts is not None) else None
-
-        # Only PENDING_PROJECTION / STAGED_PENDING belonging to OPEN or SEALING groups
-        pending_rows = conn.execute(
-            text(
-                "SELECT l.txn_id, l.occurred_at, l.admission_seq, l.amount_minor "
-                "FROM behavioral_projection_ledger l "
-                "JOIN behavioral_commit_groups g ON g.group_id = l.group_id "
-                "WHERE l.account_id = :account_id "
-                "  AND g.group_status IN ('OPEN', 'SEALING') "
-                "  AND l.projection_status IN ('PENDING_PROJECTION', 'STAGED_PENDING') "
-                "ORDER BY l.occurred_at ASC, l.admission_seq ASC, l.txn_id ASC;"
-            ),
-            {"account_id": account_id},
-        ).mappings().all()
-
-        pending_items = [
-            {
-                "txn_id": str(r["txn_id"]).lower(),
-                "occurred_at_us": datetime_to_epoch_us(r["occurred_at"]),
-                "admission_seq": int(r["admission_seq"]),
-                "amount_minor": int(r["amount_minor"]),
-            }
-            for r in pending_rows
-        ]
-
-        vel_items: dict[str, list[dict[str, Any]]] = {w: [] for w in VEL_WINDOWS_S}
-        if committed_ts is not None and ckpt_seq > 0:
-            cutoff_30d = committed_ts - timedelta(seconds=VEL_WINDOWS_S["30d"])
-            committed_rows = conn.execute(
+    """Read authoritative PostgreSQL state for generation materialization under REPEATABLE READ."""
+    with engine.connect().execution_options(isolation_level="REPEATABLE READ") as conn:
+        with conn.begin():
+            state = conn.execute(
                 text(
-                    "SELECT txn_id, occurred_at, amount_minor "
-                    "FROM behavioral_projection_ledger "
-                    "WHERE account_id = :account_id "
-                    "  AND projection_status = 'COMMITTED' "
-                    "  AND occurred_at > :cutoff_30d "
-                    "  AND occurred_at <= :committed_ts "
-                    "ORDER BY occurred_at ASC, txn_id ASC;"
+                    "SELECT fencing_generation, checkpoint_seq, committed_ts, "
+                    "       w_count, w_mean_minor, w_m2_minor, max_amt_minor "
+                    "FROM account_behavioral_state "
+                    "WHERE account_id = :account_id;"
                 ),
-                {"account_id": account_id, "cutoff_30d": cutoff_30d, "committed_ts": committed_ts},
+                {"account_id": account_id},
+            ).mappings().one_or_none()
+            if state is None:
+                raise GenerationVerificationError(f"Missing account_behavioral_state for {account_id}")
+            if int(state["fencing_generation"]) != expected_fencing_gen:
+                raise RedisFenceError(
+                    "STALE_FENCING_GEN",
+                    f"PG fencing_generation={state['fencing_generation']} != expected={expected_fencing_gen}",
+                )
+
+            ckpt_seq = int(state["checkpoint_seq"])
+            committed_ts = state["committed_ts"]
+            committed_ts_us = datetime_to_epoch_us(committed_ts) if (ckpt_seq > 0 and committed_ts is not None) else None
+
+            # Only PENDING_PROJECTION / STAGED_PENDING belonging to OPEN or SEALING groups
+            pending_rows = conn.execute(
+                text(
+                    "SELECT l.txn_id, l.occurred_at, l.admission_seq, l.amount_minor "
+                    "FROM behavioral_projection_ledger l "
+                    "JOIN behavioral_commit_groups g ON g.group_id = l.group_id "
+                    "WHERE l.account_id = :account_id "
+                    "  AND g.group_status IN ('OPEN', 'SEALING') "
+                    "  AND l.projection_status IN ('PENDING_PROJECTION', 'STAGED_PENDING') "
+                    "ORDER BY l.occurred_at ASC, l.admission_seq ASC, l.txn_id ASC;"
+                ),
+                {"account_id": account_id},
             ).mappings().all()
 
-            for cr in committed_rows:
-                ts_us = datetime_to_epoch_us(cr["occurred_at"])
-                item = {
-                    "txn_id": str(cr["txn_id"]).lower(),
-                    "ts_us": ts_us,
-                    "amount_minor": int(cr["amount_minor"]),
+            pending_items = [
+                {
+                    "txn_id": str(r["txn_id"]).lower(),
+                    "occurred_at_us": datetime_to_epoch_us(r["occurred_at"]),
+                    "admission_seq": int(r["admission_seq"]),
+                    "amount_minor": int(r["amount_minor"]),
                 }
-                for win, win_s in VEL_WINDOWS_S.items():
-                    if ts_us > committed_ts_us - (win_s * 1_000_000):
-                        vel_items[win].append(item)
+                for r in pending_rows
+            ]
+
+            vel_items: dict[str, list[dict[str, Any]]] = {w: [] for w in VEL_WINDOWS_S}
+            if committed_ts is not None and ckpt_seq > 0:
+                cutoff_30d = committed_ts - timedelta(seconds=VEL_WINDOWS_S["30d"])
+                committed_rows = conn.execute(
+                    text(
+                        "SELECT txn_id, occurred_at, amount_minor "
+                        "FROM behavioral_projection_ledger "
+                        "WHERE account_id = :account_id "
+                        "  AND projection_status = 'COMMITTED' "
+                        "  AND occurred_at > :cutoff_30d "
+                        "  AND occurred_at <= :committed_ts "
+                        "ORDER BY occurred_at ASC, txn_id ASC;"
+                    ),
+                    {"account_id": account_id, "cutoff_30d": cutoff_30d, "committed_ts": committed_ts},
+                ).mappings().all()
+
+                for cr in committed_rows:
+                    ts_us = datetime_to_epoch_us(cr["occurred_at"])
+                    item = {
+                        "txn_id": str(cr["txn_id"]).lower(),
+                        "ts_us": ts_us,
+                        "amount_minor": int(cr["amount_minor"]),
+                    }
+                    for win, win_s in VEL_WINDOWS_S.items():
+                        if ts_us > committed_ts_us - (win_s * 1_000_000):
+                            vel_items[win].append(item)
 
     return {
         "fencing_generation": int(state["fencing_generation"]),
@@ -519,6 +601,8 @@ def build_and_verify_generation(
 ) -> GenerationBuildResult:
     """Materialize a new Redis generation from PG authoritative state and verify before READY."""
     lease.assert_held()
+    if gen_id is not None and (not isinstance(gen_id, str) or not gen_id or gen_id.strip() != gen_id or ":" in gen_id):
+        raise ValueError(f"Invalid generation_id: {gen_id!r}")
     gid = gen_id or f"g-{uuid4().hex[:12]}"
     snap = _fetch_pg_generation_snapshot(engine, account_id, fencing_gen)
 
@@ -542,29 +626,43 @@ def build_and_verify_generation(
     feat_k = gen_feat_key(account_id, gid)
     pending_k = gen_pending_key(account_id, gid)
     pending_txns_k = gen_pending_txns_key(account_id, gid)
+    readers_k = gen_readers_key(account_id, gid)
 
-    # 1. ALLOCATED -> BUILDING
+    # 1. Atomic ALLOCATED reservation (rejects collisions before any mutation) -> BUILDING
     lease.assert_held()
-    r.hset(
+    res = r.eval(
+        RESERVE_GENERATION_LUA,
+        12,
+        account_lock_key(account_id),
+        account_ptr_key(account_id),
         meta_k,
-        mapping={
-            "account_id": _canon_acct(account_id),
-            "generation_id": gid,
-            "build_status": "ALLOCATED",
-            "source_checkpoint_seq": str(snap["checkpoint_seq"]),
-            "source_fencing_gen": str(fencing_gen),
-            "owner_token": lease.token,
-            "expected_key_family": gen_key_family(account_id, gid),
-            "expected_pending_count": str(len(snap["pending_items"])),
-            "expected_zset_1m_count": str(expected_zset_counts["1m"]),
-            "expected_zset_1h_count": str(expected_zset_counts["1h"]),
-            "expected_zset_24h_count": str(expected_zset_counts["24h"]),
-            "expected_zset_7d_count": str(expected_zset_counts["7d"]),
-            "expected_zset_30d_count": str(expected_zset_counts["30d"]),
-            "canonical_digest": expected_digest,
-            "created_at": str(_server_time_ms(r)),
-        },
+        feat_k,
+        pending_k,
+        pending_txns_k,
+        readers_k,
+        *(gen_vel_key(account_id, gid, w) for w in ("1m", "1h", "24h", "7d", "30d")),
+        lease.token,
+        str(fencing_gen),
+        _canon_acct(account_id),
+        gid,
+        str(snap["checkpoint_seq"]),
+        gen_key_family(account_id, gid),
+        str(len(snap["pending_items"])),
+        str(expected_zset_counts["1m"]),
+        str(expected_zset_counts["1h"]),
+        str(expected_zset_counts["24h"]),
+        str(expected_zset_counts["7d"]),
+        str(expected_zset_counts["30d"]),
+        expected_digest,
     )
+    if not isinstance(res, (list, tuple)) or len(res) < 2:
+        raise RedisFenceError("MALFORMED_LUA_RESPONSE", f"Unexpected RESERVE_GENERATION response: {res!r}")
+    res_status = res[0].decode() if isinstance(res[0], bytes) else str(res[0])
+    res_payload = res[1].decode() if isinstance(res[1], bytes) else str(res[1])
+    if res_status != "ok":
+        if res_payload == "GENERATION_ID_COLLISION":
+            raise GenerationVerificationError(f"Generation ID collision for {gid!r}")
+        raise RedisFenceError(res_payload)
     r.hset(meta_k, "build_status", "BUILDING")
 
     # 2. Materialize feat

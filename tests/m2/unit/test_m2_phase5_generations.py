@@ -44,6 +44,8 @@ from ingestion.redis_fencing import (
 from ingestion.redis_generations import (
     GenerationVerificationError,
     PUBLISH_GENERATION_LUA,
+    RESERVE_GENERATION_LUA,
+    _fetch_pg_generation_snapshot,
     build_and_verify_generation,
     compute_canonical_digest,
     datetime_to_epoch_us,
@@ -326,16 +328,20 @@ def test_verification_failures_mark_retired_and_preserve_active_ptr(seeded_phase
         b1 = build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-ok")
         publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
 
-        # Non-empty readers:<g> fails verification & marks gen-bad RETIRED; active_gen stays gen-ok
-        r.zadd(gen_readers_key(acc_1, "gen-bad"), {"reader-1": 9_999_999_999_000})
+        # Non-empty readers:<g> during VERIFYING fails verification & marks gen-bad RETIRED; active_gen stays gen-ok
+        orig_verify = __import__("ingestion.redis_generations", fromlist=["_verify_materialized_generation_in_redis"])._verify_materialized_generation_in_redis
+
+        def _inject_reader_then_verify(*args, **kwargs):
+            r.zadd(gen_readers_key(acc_1, "gen-bad"), {"reader-1": 9_999_999_999_000})
+            return orig_verify(*args, **kwargs)
+
+        monkeypatch.setattr("ingestion.redis_generations._verify_materialized_generation_in_redis", _inject_reader_then_verify)
         with pytest.raises(GenerationVerificationError, match="readers"):
             build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-bad")
         assert r.hget(gen_meta_key(acc_1, "gen-bad"), "build_status") == "RETIRED"
         assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-ok"
 
         # Tamper feat before READY -> fails digest, marks gen-tamper RETIRED
-        orig_verify = __import__("ingestion.redis_generations", fromlist=["_verify_materialized_generation_in_redis"])._verify_materialized_generation_in_redis
-
         def _tamper_then_verify(*args, **kwargs):
             r.hset(gen_feat_key(acc_1, "gen-tamper"), "max_amt_minor", "9999999")
             return orig_verify(*args, **kwargs)
@@ -392,3 +398,204 @@ def test_stale_publisher_and_non_ready_generation_rejected(seeded_phase5):
         with pytest.raises(RedisFenceError) as exc_stale:
             publish_generation(r, account_id=acc_1, lease=lease2, build_result=b1, expected_prior_gen="")
         assert exc_stale.value.code == "STALE_FENCING_GEN"
+
+
+# ============================================================================
+# 4. Targeted Hardening Corrections A, B, C (Real PG + Real Redis)
+# ============================================================================
+
+
+def test_pg_snapshot_isolation_repeatable_read_blocks_mid_snapshot_mutation(seeded_phase5, monkeypatch):
+    """Correction A: _fetch_pg_generation_snapshot runs under REPEATABLE READ so concurrent
+    admit_with_group_lifecycle commits between SELECTs cannot produce a mixed snapshot.
+    """
+    engine, _r, acc_1 = seeded_phase5
+    admit_with_group_lifecycle(engine, _txn(acc_1, 100, "10.00"))
+    freeze_open_group(engine, acc_1)
+    seal_sealing_group_and_drain(engine, acc_1)
+    g1 = allocate_fencing_generation(engine, acc_1)
+
+    after_first_select = threading.Event()
+    concurrent_committed = threading.Event()
+    observed_isolation: list[str] = []
+
+    orig_connect = engine.connect
+
+    class _SyncConnProxy:
+        def __init__(self, inner):
+            self._inner = inner
+            self._select_count = 0
+
+        def execution_options(self, **kw):
+            return _SyncConnProxy(self._inner.execution_options(**kw))
+
+        def begin(self):
+            return self._inner.begin()
+
+        def execute(self, stmt, *args, **kwargs):
+            res = self._inner.execute(stmt, *args, **kwargs)
+            self._select_count += 1
+            if self._select_count == 1:
+                iso = self._inner.exec_driver_sql("SHOW transaction_isolation").scalar_one()
+                observed_isolation.append(str(iso))
+                after_first_select.set()
+                assert concurrent_committed.wait(timeout=5.0), "Timed out waiting for concurrent PG commit"
+            return res
+
+        def __enter__(self):
+            self._inner.__enter__()
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    monkeypatch.setattr(engine, "connect", lambda: _SyncConnProxy(orig_connect()))
+
+    snap_holder: list[dict] = []
+    err_holder: list[BaseException] = []
+
+    def _run_snapshot():
+        try:
+            snap_holder.append(_fetch_pg_generation_snapshot(engine, acc_1, g1))
+        except BaseException as exc:
+            err_holder.append(exc)
+
+    admit_engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+    try:
+        t_snap = threading.Thread(target=_run_snapshot)
+        t_snap.start()
+        assert after_first_select.wait(timeout=5.0), "Snapshot did not reach first SELECT"
+
+        # Concurrent independent PG connection admits a new OPEN row (does not change checkpoint_seq)
+        admit_with_group_lifecycle(admit_engine, _txn(acc_1, 200, "55.00"))
+        concurrent_committed.set()
+        t_snap.join(timeout=5.0)
+    finally:
+        admit_engine.dispose()
+
+    assert not err_holder
+    assert observed_isolation == ["repeatable read"]
+    assert len(snap_holder) == 1
+    # Snapshot must NOT see the t=200 row committed after the REPEATABLE READ snapshot began
+    assert snap_holder[0]["pending_items"] == []
+    assert snap_holder[0]["checkpoint_seq"] == 1
+
+
+def test_generation_id_collision_protection_and_concurrent_reservation(seeded_phase5):
+    """Correction B: atomic RESERVE_GENERATION_LUA rejects active, READY, incomplete,
+    and concurrent generation_id collisions without mutating existing data or ptr.
+    """
+    engine, r, acc_1 = seeded_phase5
+    admit_with_group_lifecycle(engine, _txn(acc_1, 100, "10.00"))
+    freeze_open_group(engine, acc_1)
+    seal_sealing_group_and_drain(engine, acc_1)
+
+    g1 = allocate_fencing_generation(engine, acc_1)
+    with fenced_account_lock(r, acc_1, ttl_ms=5_000, auto_renew=False) as lease:
+        install_fence(r, acc_1, lock_token=lease.token, fencing_gen=g1)
+
+        # 1. Active generation collision
+        b_act = build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-act")
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b_act, expected_prior_gen="")
+        meta_before = r.hgetall(gen_meta_key(acc_1, "gen-act"))
+        with pytest.raises(GenerationVerificationError, match="collision"):
+            build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-act")
+        assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-act"
+        assert r.hgetall(gen_meta_key(acc_1, "gen-act")) == meta_before
+
+        # 2. READY generation collision
+        b_rdy = build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-rdy")
+        with pytest.raises(GenerationVerificationError, match="collision"):
+            build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-rdy")
+        assert r.hget(gen_meta_key(acc_1, "gen-rdy"), "build_status") == "READY"
+        assert r.hget(gen_meta_key(acc_1, "gen-rdy"), "canonical_digest") == b_rdy.canonical_digest
+
+        # 3. Incomplete generation collision (BUILDING metadata already present)
+        r.hset(gen_meta_key(acc_1, "gen-inc"), mapping={"account_id": str(acc_1), "build_status": "BUILDING"})
+        with pytest.raises(GenerationVerificationError, match="collision"):
+            build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-inc")
+        assert r.hget(gen_meta_key(acc_1, "gen-inc"), "build_status") == "BUILDING"
+        assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-act"
+
+        # 4. Foreign-account metadata collision on acc_1's keyspace rejected fail-closed
+        other_acc = uuid4()
+        r.hset(gen_meta_key(acc_1, "gen-foreign"), mapping={"account_id": str(other_acc), "build_status": "READY"})
+        with pytest.raises(GenerationVerificationError, match="collision"):
+            build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-foreign")
+        assert r.hget(gen_meta_key(acc_1, "gen-foreign"), "account_id") == str(other_acc)
+
+        # 5. Concurrent attempts to reserve the exact same gen_id via independent Redis clients
+        barrier = threading.Barrier(2)
+        results: list[list[str]] = []
+        lock_res = threading.Lock()
+
+        def _reserve_worker():
+            cli = redis.Redis.from_url(REDIS_URL, decode_responses=True)
+            barrier.wait(timeout=5.0)
+            res = cli.eval(
+                RESERVE_GENERATION_LUA,
+                12,
+                account_lock_key(acc_1),
+                account_ptr_key(acc_1),
+                gen_meta_key(acc_1, "gen-race"),
+                gen_feat_key(acc_1, "gen-race"),
+                gen_pending_key(acc_1, "gen-race"),
+                gen_pending_txns_key(acc_1, "gen-race"),
+                gen_readers_key(acc_1, "gen-race"),
+                *(gen_vel_key(acc_1, "gen-race", w) for w in ("1m", "1h", "24h", "7d", "30d")),
+                lease.token,
+                str(g1),
+                str(acc_1),
+                "gen-race",
+                "1",
+                gen_key_family(acc_1, "gen-race"),
+                "0",
+                "1", "1", "1", "1", "1",
+                b_act.canonical_digest,
+            )
+            with lock_res:
+                results.append(res)
+
+        t1 = threading.Thread(target=_reserve_worker)
+        t2 = threading.Thread(target=_reserve_worker)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5.0)
+        t2.join(timeout=5.0)
+        assert sorted(results) == [["err", "GENERATION_ID_COLLISION"], ["ok", "gen-race"]]
+
+
+def test_publish_self_replacement_rejected_without_partial_mutation(seeded_phase5):
+    """Correction C: PUBLISH_GENERATION_LUA rejects expected_prior_gen == new_gen_id
+    with INVALID_PRIOR_GEN before any mutation, preserving ptr and metadata.
+    """
+    engine, r, acc_1 = seeded_phase5
+    admit_with_group_lifecycle(engine, _txn(acc_1, 100, "10.00"))
+    freeze_open_group(engine, acc_1)
+    seal_sealing_group_and_drain(engine, acc_1)
+
+    g1 = allocate_fencing_generation(engine, acc_1)
+    with fenced_account_lock(r, acc_1, ttl_ms=5_000, auto_renew=False) as lease:
+        install_fence(r, acc_1, lock_token=lease.token, fencing_gen=g1)
+        b1 = build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-1")
+        p1 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+        assert p1.generation_id == "gen-1"
+
+        b2 = build_and_verify_generation(engine, r, account_id=acc_1, lease=lease, fencing_gen=g1, gen_id="gen-2")
+
+        # Self-replacement on gen-2 (expected_prior_gen == new_gen_id == "gen-2") rejected before mutation
+        with pytest.raises(RedisFenceError) as exc_self:
+            publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-2")
+        assert exc_self.value.code == "INVALID_PRIOR_GEN"
+        assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+        assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+        assert r.hget(gen_meta_key(acc_1, "gen-1"), "retired_at") is None
+        assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+
+        # Normal replacement still succeeds
+        p2 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+        assert p2.generation_id == "gen-2"
+        assert p2.retired_generation_id == "gen-1"
+        assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
+        assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+        assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "RETIRED"
