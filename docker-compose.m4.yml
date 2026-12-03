@@ -1,0 +1,62 @@
+# docker-compose.m4.yml - layered over docker-compose.yml:
+#   docker compose -f docker-compose.yml -f docker-compose.m4.yml up -d --build transaction_scorer ingestion
+# Reuses postgres, redis, mlflow, and aegisnet network from docker-compose.yml.
+services:
+  transaction_scorer:
+    build:
+      context: .
+      dockerfile: services/transaction_scorer/Dockerfile
+    container_name: aegisflow-transaction-scorer
+    depends_on:
+      mlflow:
+        condition: service_started
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      SCORER_MODEL_NAME: ${SCORER_MODEL_NAME:-aegisflow-fraud}
+      SCORER_HOST: 0.0.0.0
+      SCORER_PORT: "8001"
+      SCORER_SERVICE_KEY: ${SCORER_SERVICE_KEY:-}
+    expose:
+      - "8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+    networks:
+      - aegisnet
+
+  ingestion:
+    build:
+      context: .
+      dockerfile: services/ingestion/Dockerfile
+    container_name: aegisflow-ingestion
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      transaction_scorer:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://${DB_USER:-aegis}:${DB_PASS:-aegis_dev_2026}@postgres:5432/${DB_NAME:-aegisflow}
+      REDIS_URL: redis://redis:6379/0
+      SERVICE_KEY: ${SERVICE_KEY:?set SERVICE_KEY in .env}
+      ENABLE_M3_ADMISSION: "true"
+      ENABLE_M4_SCORING: "true"
+      SCORER_URL: http://transaction_scorer:8001
+      SCORER_TIMEOUT_S: ${SCORER_TIMEOUT_S:-0.5}
+      SCORER_SERVICE_KEY: ${SCORER_SERVICE_KEY:-}
+    ports:
+      - "8001:8001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+    restart: unless-stopped
+    networks:
+      - aegisnet

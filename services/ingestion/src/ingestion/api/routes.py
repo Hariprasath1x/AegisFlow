@@ -5,7 +5,7 @@ from __future__ import annotations
 import secrets
 import time
 from typing import Any
-from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from loguru import logger
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
@@ -52,6 +52,32 @@ try:
 except ValueError:
     ONLINE_FEATURE_SECONDS = REGISTRY._names_to_collectors["af_online_feature_seconds"]
 
+try:
+    SCORER_REQUEST_SECONDS = Histogram(
+        "af_scorer_request_seconds",
+        "Latency of synchronous M4 transaction_scorer REST call in seconds",
+    )
+except ValueError:
+    SCORER_REQUEST_SECONDS = REGISTRY._names_to_collectors["af_scorer_request_seconds"]
+
+try:
+    SCORER_ERRORS_TOTAL = Counter(
+        "af_scorer_errors_total",
+        "Total M4 scoring or persistence failures by reason",
+        ["reason"],
+    )
+except ValueError:
+    SCORER_ERRORS_TOTAL = REGISTRY._names_to_collectors["af_scorer_errors_total"]
+
+
+def _post_scorer(client: Any, url: str, payload: dict[str, Any], headers: dict[str, str]) -> Any:
+    if not headers:
+        return client.post(url, json=payload)
+    try:
+        return client.post(url, json=payload, headers=headers)
+    except TypeError:
+        return client.post(url, json=payload)
+
 
 # ============================================================================
 # Security / Authentication Dependency
@@ -82,6 +108,7 @@ def verify_service_key(
 def ingest_transaction(
     t: TransactionIn,
     response: Response,
+    request: Request,
 ) -> TransactionOut:
     """Ingest a transaction following the exact lifecycle:
 
@@ -226,25 +253,40 @@ def ingest_transaction(
             "channel": t.channel,
             "features": wire_feats,
         }
+        scorer_headers: dict[str, str] = {}
+        req_id = request.headers.get("X-Request-ID") or response.headers.get("X-Request-ID")
+        if req_id:
+            scorer_headers["X-Request-ID"] = req_id
+        if config.SCORER_SERVICE_KEY:
+            scorer_headers["X-Service-Key"] = config.SCORER_SERVICE_KEY
+
+        s_t0 = time.perf_counter()
         try:
-            scorer_resp = deps.scorer_client().post(
+            scorer_resp = _post_scorer(
+                deps.scorer_client(),
                 f"{config.SCORER_URL.rstrip('/')}/api/v1/score",
-                json=score_req_payload,
+                score_req_payload,
+                scorer_headers,
             )
         except httpx.TimeoutException as exc:
+            SCORER_ERRORS_TOTAL.labels(reason="timeout").inc()
             logger.error(f"Scorer timeout for transaction {t.id}: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Transaction scorer timed out.",
             )
         except httpx.HTTPError as exc:
+            SCORER_ERRORS_TOTAL.labels(reason="http_error").inc()
             logger.error(f"Scorer unavailable for transaction {t.id}: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="Transaction scorer unavailable.",
             )
+        finally:
+            SCORER_REQUEST_SECONDS.observe(time.perf_counter() - s_t0)
 
         if scorer_resp.status_code != status.HTTP_200_OK:
+            SCORER_ERRORS_TOTAL.labels(reason="bad_status").inc()
             logger.error(f"Scorer returned HTTP {scorer_resp.status_code} for transaction {t.id}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -263,6 +305,7 @@ def ingest_transaction(
             rule_forced_decline = bool(body.get("rule_forced_decline", False))
             scorer_version = str(body.get("champion_version", "unknown"))
         except Exception as exc:
+            SCORER_ERRORS_TOTAL.labels(reason="invalid_payload").inc()
             logger.error(f"Invalid scorer response for transaction {t.id}: {exc}")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -281,8 +324,10 @@ def ingest_transaction(
                     scorer_version=scorer_version,
                 )
             except DuplicateTransactionConflictError as exc:
+                SCORER_ERRORS_TOTAL.labels(reason="ownership_conflict").inc()
                 raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
             except Exception as exc:
+                SCORER_ERRORS_TOTAL.labels(reason="persistence_error").inc()
                 logger.error(f"Failed to persist risk assessment for transaction {t.id}: {exc}")
                 raise HTTPException(
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,

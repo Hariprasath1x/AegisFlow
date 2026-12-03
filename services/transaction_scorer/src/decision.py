@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import threading
 from typing import Any
 
 import numpy as np
@@ -30,13 +31,30 @@ def _predict_calibrated_score(bundle: LoadedModelBundle, feature_df: pd.DataFram
     return cal_score
 
 
+_EXPLAINER_LOCK = threading.Lock()
+_EXPLAINER_CACHE: dict[tuple[str, str, str], Any] = {}
+
+
+def _get_explainer(bundle: LoadedModelBundle) -> Any:
+    key = (bundle.run_id, bundle.alias, bundle.version)
+    explainer = _EXPLAINER_CACHE.get(key)
+    if explainer is not None:
+        return explainer
+    with _EXPLAINER_LOCK:
+        explainer = _EXPLAINER_CACHE.get(key)
+        if explainer is None:
+            explainer = fraud_models.shap_explainer(bundle.model)
+            _EXPLAINER_CACHE[key] = explainer
+        return explainer
+
+
 def _compute_reason_codes(
     bundle: LoadedModelBundle,
     feature_df: pd.DataFrame,
     k: int = 5,
 ) -> list[ReasonCode]:
     try:
-        explainer = fraud_models.shap_explainer(bundle.model)
+        explainer = _get_explainer(bundle)
         reasons = fraud_models.top_reason_codes(explainer, feature_df, list(bundle.feature_names), k=k)
         out: list[ReasonCode] = []
         for item in reasons:
