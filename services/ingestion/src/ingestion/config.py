@@ -40,4 +40,7 @@ SERVICE_KEY = os.getenv(
 )
 
 ENABLE_M3_ADMISSION = os.getenv("ENABLE_M3_ADMISSION", "false").lower() in {"1", "true", "yes"}
+ENABLE_M4_SCORING = os.getenv("ENABLE_M4_SCORING", "false").lower() in {"1", "true", "yes"}
+SCORER_URL = os.getenv("SCORER_URL", "")
+SCORER_TIMEOUT_S = float(os.getenv("SCORER_TIMEOUT_S", "0.5"))
 

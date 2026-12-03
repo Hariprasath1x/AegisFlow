@@ -140,6 +140,19 @@ class Store(Protocol):
         ...
 
 
+_SCORER_TO_DB_DECISION = {
+    "APPROVE": "allow",
+    "REVIEW": "review",
+    "DECLINE": "block",
+}
+_DB_TO_SCORER_DECISION = {
+    "allow": "APPROVE",
+    "allow_monitor": "APPROVE",
+    "review": "REVIEW",
+    "block": "DECLINE",
+}
+
+
 class PgStore:
     """PostgreSQL implementation of transaction and entity-edge persistence."""
 
@@ -552,6 +565,98 @@ class PgStore:
             self._translate_integrity_error(exc)
             raise  # unreachable; satisfies type checker
 
+    def get_risk_decision(
+        self,
+        txn_id: UUID,
+        *,
+        account_id: UUID | None = None,
+    ) -> str | None:
+        """Return durable scoring decision from risk_assessments if scored; None if pending."""
+        with self.engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    "SELECT r.decision, t.account_id "
+                    "FROM risk_assessments r "
+                    "JOIN transactions t ON t.txn_id = r.txn_id "
+                    "WHERE r.txn_id = :txn_id;"
+                ),
+                {"txn_id": txn_id},
+            ).mappings().one_or_none()
+        if row is None:
+            return None
+        if account_id is not None and row["account_id"] != account_id:
+            raise DuplicateTransactionConflictError(
+                f"Transaction ID {txn_id} already exists for a different account"
+            )
+        db_dec = str(row["decision"])
+        if db_dec not in _DB_TO_SCORER_DECISION:
+            raise RuntimeError(f"Unsupported persisted risk_assessments.decision: {db_dec!r}")
+        return _DB_TO_SCORER_DECISION[db_dec]
+
+    def save_risk_assessment(
+        self,
+        *,
+        txn_id: UUID,
+        account_id: UUID,
+        decision: str,
+        champion_score: float,
+        rule_hits_count: int,
+        rule_forced_decline: bool,
+        scorer_version: str,
+    ) -> str:
+        """Persist scoring decision idempotently in risk_assessments; concurrent retries resolve to one winner."""
+        if decision not in _SCORER_TO_DB_DECISION:
+            raise ValueError(f"Unsupported scorer decision: {decision!r}")
+        db_decision = _SCORER_TO_DB_DECISION[decision]
+        if decision == "DECLINE":
+            risk_band = "critical" if rule_forced_decline else "high"
+        elif decision == "REVIEW":
+            risk_band = "medium"
+        else:
+            risk_band = "low"
+        blended_score = max(0, min(100, int(round(float(champion_score) * 100.0))))
+
+        with self.engine.begin() as conn:
+            acct_row = conn.execute(
+                text("SELECT account_id FROM transactions WHERE txn_id = :txn_id;"),
+                {"txn_id": txn_id},
+            ).scalar_one_or_none()
+            if acct_row is None:
+                raise UnknownEntity(f"Cannot persist risk assessment for unknown txn_id {txn_id}")
+            if acct_row != account_id:
+                raise DuplicateTransactionConflictError(
+                    f"Transaction ID {txn_id} already exists for a different account"
+                )
+
+            inserted_dec = conn.execute(
+                text(
+                    "INSERT INTO risk_assessments ("
+                    "    txn_id, rule_score, model_score, blended_score, risk_band, decision, scored_at, scorer_version"
+                    ") VALUES ("
+                    "    :txn_id, :rule_score, :model_score, :blended_score, :risk_band, :decision, NOW(), :scorer_version"
+                    ") "
+                    "ON CONFLICT (txn_id) DO NOTHING "
+                    "RETURNING decision;"
+                ),
+                {
+                    "txn_id": txn_id,
+                    "rule_score": int(rule_hits_count),
+                    "model_score": float(champion_score),
+                    "blended_score": blended_score,
+                    "risk_band": risk_band,
+                    "decision": db_decision,
+                    "scorer_version": str(scorer_version),
+                },
+            ).scalar_one_or_none()
+            if inserted_dec is not None:
+                return _DB_TO_SCORER_DECISION[str(inserted_dec)]
+
+            existing_dec = conn.execute(
+                text("SELECT decision FROM risk_assessments WHERE txn_id = :txn_id;"),
+                {"txn_id": txn_id},
+            ).scalar_one()
+            return _DB_TO_SCORER_DECISION[str(existing_dec)]
+
 
 class MemoryStore:
     """In-memory test double for transaction and entity-edge persistence."""
@@ -572,6 +677,8 @@ class MemoryStore:
         self.edge_timestamps: dict[tuple[str, str, str, str, str], tuple[datetime, datetime]] = {}
         self.admission_seqs: dict[str, int] = {}
         self.ledger: dict[UUID, AdmissionResult] = {}
+        self.risk_decisions: dict[UUID, str] = {}
+        self._risk_lock = __import__("threading").Lock()
         self._healthy: bool = True
 
     def admit_event(self, t: TransactionIn) -> AdmissionResult:
@@ -669,3 +776,38 @@ class MemoryStore:
                 self.edge_timestamps[edge] = (t.ts, t.ts)
 
         return True
+
+    def get_risk_decision(
+        self,
+        txn_id: UUID,
+        *,
+        account_id: UUID | None = None,
+    ) -> str | None:
+        with self._risk_lock:
+            existing_txn = self.transactions.get(txn_id)
+            if existing_txn is not None and account_id is not None and existing_txn.account_id != account_id:
+                raise DuplicateTransactionConflictError(
+                    f"Transaction ID {txn_id} already exists for a different account"
+                )
+            return self.risk_decisions.get(txn_id)
+
+    def save_risk_assessment(
+        self,
+        *,
+        txn_id: UUID,
+        account_id: UUID,
+        decision: str,
+        champion_score: float,
+        rule_hits_count: int,
+        rule_forced_decline: bool,
+        scorer_version: str,
+    ) -> str:
+        with self._risk_lock:
+            existing_txn = self.transactions.get(txn_id)
+            if existing_txn is None:
+                raise UnknownEntity(f"Cannot persist risk assessment for unknown txn_id {txn_id}")
+            if existing_txn.account_id != account_id:
+                raise DuplicateTransactionConflictError(
+                    f"Transaction ID {txn_id} already exists for a different account"
+                )
+            return self.risk_decisions.setdefault(txn_id, decision)

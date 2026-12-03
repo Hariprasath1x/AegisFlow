@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from sqlalchemy import create_engine
+import httpx
 import redis
 
 from ingestion import config
@@ -10,6 +11,7 @@ from ingestion.persistence import PgStore, Store
 
 _store: Store | None = None
 _redis: redis.Redis | None = None
+_scorer_client: httpx.Client | None = None
 
 
 def store() -> Store:
@@ -35,8 +37,19 @@ def redis_client() -> redis.Redis:
     return _redis
 
 
+def scorer_client() -> httpx.Client:
+    """Return the process-level synchronous HTTP client for transaction_scorer."""
+    global _scorer_client
+    if _scorer_client is None:
+        _scorer_client = httpx.Client(timeout=config.SCORER_TIMEOUT_S)
+    return _scorer_client
+
+
 def reset_deps() -> None:
     """Reset dependency singletons to None (for clean test isolation)."""
-    global _store, _redis
+    global _store, _redis, _scorer_client
     _store = None
     _redis = None
+    if _scorer_client is not None:
+        _scorer_client.close()
+        _scorer_client = None

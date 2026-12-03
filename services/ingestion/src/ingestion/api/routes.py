@@ -14,6 +14,7 @@ from prometheus_client import (
     Histogram,
     generate_latest,
 )
+import httpx
 import redis
 
 from ingestion import config, deps, online_features
@@ -25,6 +26,7 @@ from ingestion.persistence import (
     DuplicateExternalRefError,
     LegacyReconstructionError,
 )
+from ingestion.redis_reader import ActiveGenerationError, assemble_online_core_vector
 from ingestion.schemas import TransactionIn, TransactionOut, compare_canonical_fields
 
 router = APIRouter()
@@ -160,13 +162,30 @@ def ingest_transaction(
                 detail="Transaction ID already exists with conflicting payload",
             )
 
+    # 2.5 Durable idempotent scoring lookup for duplicate retries (never re-score or mutate Redis)
+    if config.ENABLE_M4_SCORING and not inserted and hasattr(store, "get_risk_decision"):
+        try:
+            persisted_decision = store.get_risk_decision(t.id, account_id=t.account_id)
+        except DuplicateTransactionConflictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
+        except Exception as exc:
+            logger.error(f"Failed to read persisted risk decision for transaction {t.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Failed to verify persisted scoring decision.",
+            )
+        if persisted_decision is not None:
+            TRANSACTIONS_TOTAL.labels(result="duplicate").inc()
+            response.status_code = status.HTTP_200_OK
+            return TransactionOut(id=t.id, decision=persisted_decision, duplicate=True)
+
     # 3. Update online feature state in Redis under short-lived fenced per-account lock
     r = deps.redis_client()
     try:
         t0 = time.perf_counter()
         with account_lock(r, t.account_id, ttl_ms=1_000, wait_timeout_s=2.0) as lease:
             with online_features.fenced_by(lease.key, lease.token):
-                online_features.update(r, t.feature_input())
+                m2_feats = online_features.update(r, t.feature_input())
         ONLINE_FEATURE_SECONDS.observe(time.perf_counter() - t0)
     except (redis.RedisError, Exception) as exc:
         logger.error(f"Redis feature update failed for transaction {t.id}: {exc}")
@@ -176,15 +195,109 @@ def ingest_transaction(
             detail="Transaction stored; online features pending. Please retry.",
         )
 
-    # 4. Return appropriate response
+    # 4. Synchronous M4 REST scoring (when enabled)
+    decision: str | None = None
+    if config.ENABLE_M4_SCORING:
+        if not config.SCORER_URL:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="M4 scoring enabled but SCORER_URL is not configured.",
+            )
+        try:
+            wire_feats, _snap = assemble_online_core_vector(
+                r,
+                t,
+                m2_feats=m2_feats,
+                is_duplicate=not inserted,
+            )
+        except ActiveGenerationError as exc:
+            logger.error(f"Active generation read failed for transaction {t.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Active behavioural state unavailable ({exc.code}).",
+            )
+
+        score_req_payload = {
+            "transaction_id": str(t.id),
+            "account_id": str(t.account_id),
+            "ts": t.ts.isoformat(),
+            "amount": str(t.amount),
+            "currency": t.currency,
+            "channel": t.channel,
+            "features": wire_feats,
+        }
+        try:
+            scorer_resp = deps.scorer_client().post(
+                f"{config.SCORER_URL.rstrip('/')}/api/v1/score",
+                json=score_req_payload,
+            )
+        except httpx.TimeoutException as exc:
+            logger.error(f"Scorer timeout for transaction {t.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Transaction scorer timed out.",
+            )
+        except httpx.HTTPError as exc:
+            logger.error(f"Scorer unavailable for transaction {t.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Transaction scorer unavailable.",
+            )
+
+        if scorer_resp.status_code != status.HTTP_200_OK:
+            logger.error(f"Scorer returned HTTP {scorer_resp.status_code} for transaction {t.id}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Transaction scorer rejected request (HTTP {scorer_resp.status_code}).",
+            )
+
+        try:
+            body = scorer_resp.json()
+            resp_tid = str(body.get("transaction_id", ""))
+            resp_decision = body.get("decision")
+            if resp_tid != str(t.id) or resp_decision not in {"APPROVE", "REVIEW", "DECLINE"}:
+                raise ValueError(f"Invalid scorer payload: {body!r}")
+            decision = str(resp_decision)
+            champion_score = float(body["champion_score"])
+            rule_hits_count = len(body.get("rule_hits") or [])
+            rule_forced_decline = bool(body.get("rule_forced_decline", False))
+            scorer_version = str(body.get("champion_version", "unknown"))
+        except Exception as exc:
+            logger.error(f"Invalid scorer response for transaction {t.id}: {exc}")
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Invalid response from transaction scorer.",
+            )
+
+        if hasattr(store, "save_risk_assessment"):
+            try:
+                decision = store.save_risk_assessment(
+                    txn_id=t.id,
+                    account_id=t.account_id,
+                    decision=decision,
+                    champion_score=champion_score,
+                    rule_hits_count=rule_hits_count,
+                    rule_forced_decline=rule_forced_decline,
+                    scorer_version=scorer_version,
+                )
+            except DuplicateTransactionConflictError as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=exc.detail)
+            except Exception as exc:
+                logger.error(f"Failed to persist risk assessment for transaction {t.id}: {exc}")
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Scoring completed but durable persistence failed; please retry.",
+                )
+
+    # 5. Return appropriate response
     if inserted:
         TRANSACTIONS_TOTAL.labels(result="created").inc()
         response.status_code = status.HTTP_201_CREATED
-        return TransactionOut(id=t.id, decision=None, duplicate=False)
+        return TransactionOut(id=t.id, decision=decision, duplicate=False)
     else:
         TRANSACTIONS_TOTAL.labels(result="duplicate").inc()
         response.status_code = status.HTTP_200_OK
-        return TransactionOut(id=t.id, decision=None, duplicate=True)
+        return TransactionOut(id=t.id, decision=decision, duplicate=True)
 
 
 # ============================================================================
