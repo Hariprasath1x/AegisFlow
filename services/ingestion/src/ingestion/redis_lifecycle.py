@@ -269,6 +269,7 @@ RETIRE_ABANDONED_GENERATION_LUA: str = """
 local lock_key = KEYS[1]
 local ptr_key = KEYS[2]
 local meta_key = KEYS[3]
+local readers_key = KEYS[4]
 
 local lock_token = ARGV[1]
 local expected_fencing_gen = tonumber(ARGV[2])
@@ -305,17 +306,28 @@ local status = redis.call('HGET', meta_key, 'build_status') or ''
 if status == 'RETIRED' then
     return {'ok', 'ALREADY_RETIRED'}
 end
-if status == 'ACTIVE' then
-    return {'err', 'CANNOT_RETIRE_ACTIVE_GEN'}
-end
-if status ~= 'ALLOCATED' and status ~= 'BUILDING' and status ~= 'VERIFYING' and status ~= 'READY' then
-    return {'err', 'INVALID_GENERATION_STATUS'}
-end
 
 local src_fence = tonumber(redis.call('HGET', meta_key, 'source_fencing_gen') or '')
 local owner = redis.call('HGET', meta_key, 'owner_token') or ''
 if not src_fence or (src_fence >= expected_fencing_gen and owner == lock_token) then
     return {'err', 'GENERATION_OWNED_BY_CURRENT_WORKER'}
+end
+
+if status == 'ACTIVE' then
+    -- Only allow retiring an unreferenced ACTIVE generation from a stale fence when zero readers exist
+    if src_fence >= expected_fencing_gen then
+        return {'err', 'CANNOT_RETIRE_ACTIVE_GEN'}
+    end
+    if redis.call('EXISTS', readers_key) == 1 then
+        if redis.call('TYPE', readers_key).ok ~= 'zset' then
+            return {'err', 'INVALID_READERS_KEY'}
+        end
+        if redis.call('ZCARD', readers_key) ~= 0 then
+            return {'err', 'READERS_STILL_ACTIVE'}
+        end
+    end
+elseif status ~= 'ALLOCATED' and status ~= 'BUILDING' and status ~= 'VERIFYING' and status ~= 'READY' then
+    return {'err', 'INVALID_GENERATION_STATUS'}
 end
 
 local t = redis.call('TIME')
@@ -581,10 +593,11 @@ def retire_abandoned_generation(
     lease.assert_held()
     res = r.eval(
         RETIRE_ABANDONED_GENERATION_LUA,
-        3,
+        4,
         account_lock_key(account_id),
         account_ptr_key(account_id),
         gen_meta_key(account_id, gen_id),
+        gen_readers_key(account_id, gen_id),
         lease.token,
         str(fencing_gen),
         gen_id,

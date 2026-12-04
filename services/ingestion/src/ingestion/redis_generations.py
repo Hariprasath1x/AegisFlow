@@ -322,17 +322,18 @@ local ptr_fencing = tonumber(redis.call('HGET', ptr_key, 'fencing_gen') or '')
 if not ptr_fencing or ptr_fencing ~= expected_fencing_gen then
     return {'err', 'STALE_FENCING_GEN'}
 end
-local cur_active = redis.call('HGET', ptr_key, 'active_gen') or ''
-if cur_active ~= expected_prior_gen then
-    return {'err', 'PTR_ACTIVE_GEN_MISMATCH'}
+local ptr_owner = redis.call('HGET', ptr_key, 'owner_token') or ''
+if ptr_owner ~= '' and ptr_owner ~= lock_token then
+    return {'err', 'OWNER_TOKEN_MISMATCH'}
 end
+local cur_active = redis.call('HGET', ptr_key, 'active_gen') or ''
 
--- 3. New generation READY & metadata preconditions
+-- 3. New generation identity, fence, checkpoint & digest preconditions
 if redis.call('EXISTS', new_meta_key) ~= 1 or redis.call('TYPE', new_meta_key).ok ~= 'hash' then
     return {'err', 'MISSING_NEW_META'}
 end
-if redis.call('HGET', new_meta_key, 'build_status') ~= 'READY' then
-    return {'err', 'GENERATION_NOT_READY'}
+if (redis.call('HGET', new_meta_key, 'generation_id') or '') ~= new_gen_id then
+    return {'err', 'GEN_ID_MISMATCH'}
 end
 local meta_ckpt = tonumber(redis.call('HGET', new_meta_key, 'source_checkpoint_seq') or '')
 if not meta_ckpt or meta_ckpt ~= expected_ckpt_seq then
@@ -342,26 +343,74 @@ local meta_fence = tonumber(redis.call('HGET', new_meta_key, 'source_fencing_gen
 if not meta_fence or meta_fence ~= expected_fencing_gen then
     return {'err', 'FENCE_MISMATCH'}
 end
+local meta_owner = redis.call('HGET', new_meta_key, 'owner_token') or ''
+if meta_owner ~= '' and meta_owner ~= lock_token then
+    return {'err', 'OWNER_TOKEN_MISMATCH'}
+end
 if redis.call('HGET', new_meta_key, 'canonical_digest') ~= expected_digest then
     return {'err', 'DIGEST_MISMATCH'}
 end
 
+local new_status = redis.call('HGET', new_meta_key, 'build_status') or ''
+local old_status = ''
 if expected_prior_gen ~= '' then
     if redis.call('EXISTS', old_meta_key) ~= 1 or redis.call('TYPE', old_meta_key).ok ~= 'hash' then
         return {'err', 'MISSING_OLD_META'}
     end
+    if (redis.call('HGET', old_meta_key, 'generation_id') or '') ~= expected_prior_gen then
+        return {'err', 'OLD_GEN_ID_MISMATCH'}
+    end
+    old_status = redis.call('HGET', old_meta_key, 'build_status') or ''
 end
 
 -- 4. Server-side timestamp via Redis TIME
 local t = redis.call('TIME')
 local srv_now_ms = tostring(tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000))
 
--- 5. Ordered atomic swap: meta statuses first, then ptr.active_gen
-redis.call('HSET', new_meta_key, 'build_status', 'ACTIVE', 'activated_at', srv_now_ms)
+-- 5. Idempotency & intermediate-state reconciliation when ptr already references new_gen_id
+if cur_active == new_gen_id then
+    if new_status == 'READY' then
+        return {'err', 'INCONSISTENT_PTR_STATE'}
+    end
+    if new_status ~= 'ACTIVE' then
+        return {'err', 'GENERATION_NOT_READY'}
+    end
+    if expected_prior_gen == '' then
+        return {'ok', new_gen_id}
+    end
+    if old_status == 'RETIRED' then
+        return {'ok', new_gen_id}
+    end
+    if old_status == 'ACTIVE' then
+        redis.call('HSET', old_meta_key, 'build_status', 'RETIRED', 'retired_at', srv_now_ms)
+        return {'ok', new_gen_id}
+    end
+    return {'err', 'INVALID_OLD_META_STATUS'}
+end
+
+-- 6. Verify expected_prior_gen & old_meta ACTIVE status before mutating
+if cur_active ~= expected_prior_gen then
+    return {'err', 'PTR_ACTIVE_GEN_MISMATCH'}
+end
+if expected_prior_gen ~= '' and old_status ~= 'ACTIVE' then
+    return {'err', 'INVALID_OLD_META_STATUS'}
+end
+if new_status ~= 'READY' and new_status ~= 'ACTIVE' then
+    return {'err', 'GENERATION_NOT_READY'}
+end
+
+-- 7. Safe publication ordering:
+--    (a) new_meta = ACTIVE -> (b) ptr.active_gen = new_gen_id -> (c) old_meta = RETIRED
+--    Never retire old_meta before ptr.active_gen has switched to new_gen_id.
+if new_status == 'READY' then
+    redis.call('HSET', new_meta_key, 'build_status', 'ACTIVE', 'activated_at', srv_now_ms)
+elseif not redis.call('HGET', new_meta_key, 'activated_at') then
+    redis.call('HSET', new_meta_key, 'activated_at', srv_now_ms)
+end
+redis.call('HSET', ptr_key, 'active_gen', new_gen_id)
 if expected_prior_gen ~= '' then
     redis.call('HSET', old_meta_key, 'build_status', 'RETIRED', 'retired_at', srv_now_ms)
 end
-redis.call('HSET', ptr_key, 'active_gen', new_gen_id)
 return {'ok', new_gen_id}
 """
 

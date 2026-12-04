@@ -511,3 +511,76 @@ def test_phase6_cluster_hash_slot_compatibility():
         *(gen_vel_key(acc_1, gid, w) for w in ("1m", "1h", "24h", "7d", "30d")),
     ]
     assert len({redis_hash_slot(k) for k in keys}) == 1
+
+
+def test_impl01_retire_abandoned_active_unreferenced_gen_and_cleanup_safety():
+    """IMPL-01: A stale-fence unreferenced ACTIVE generation (from an interrupted publish
+    before ptr swap) can be safely retired by a higher-fence worker when zero readers exist,
+    while ptr.active_gen and active-reader generations remain protected.
+    """
+    import fakeredis
+    from types import SimpleNamespace
+    from ingestion.redis_generations import GenerationBuildResult, gen_key_family
+
+    acc_1 = uuid4()
+    r = fakeredis.FakeRedis(decode_responses=True)
+
+    # Worker 1 (fencing_gen=1) publishes gen-live, then leaves gen-abandoned marked ACTIVE (pre-ptr-swap)
+    r.set(account_lock_key(acc_1), "tok-1", px=30_000)
+    r.hset(account_ptr_key(acc_1), mapping={"fencing_gen": "1", "owner_token": "tok-1"})
+    lease1 = SimpleNamespace(token="tok-1", assert_held=lambda: None)
+
+    for gid, ckpt in (("gen-live", 1), ("gen-abandoned", 2)):
+        r.hset(
+            gen_meta_key(acc_1, gid),
+            mapping={
+                "account_id": str(acc_1).lower(),
+                "generation_id": gid,
+                "build_status": "READY",
+                "source_checkpoint_seq": str(ckpt),
+                "source_fencing_gen": "1",
+                "owner_token": "tok-1",
+                "expected_key_family": gen_key_family(acc_1, gid),
+                "canonical_digest": "a" * 64,
+            },
+        )
+    b_live = GenerationBuildResult(
+        account_id=acc_1,
+        generation_id="gen-live",
+        source_checkpoint_seq=1,
+        source_fencing_gen=1,
+        canonical_digest="a" * 64,
+        expected_pending_count=0,
+        expected_zset_counts={"1m": 0, "1h": 0, "24h": 0, "7d": 0, "30d": 0},
+        build_status="READY",
+    )
+    publish_generation(r, account_id=acc_1, lease=lease1, build_result=b_live, expected_prior_gen="")
+    r.hset(gen_meta_key(acc_1, "gen-abandoned"), "build_status", "ACTIVE")
+
+    # Worker 2 takes over with higher fence g2=2 > g1=1
+    r.set(account_lock_key(acc_1), "tok-2", px=30_000)
+    r.hset(account_ptr_key(acc_1), mapping={"fencing_gen": "2", "owner_token": "tok-2", "active_gen": "gen-live"})
+    lease2 = SimpleNamespace(token="tok-2", assert_held=lambda: None)
+
+    # ptr.active_gen (gen-live) cannot be retired
+    with pytest.raises(RedisFenceError) as exc_live:
+        retire_abandoned_generation(r, account_id=acc_1, lease=lease2, fencing_gen=2, gen_id="gen-live")
+    assert exc_live.value.code == "CANNOT_RETIRE_ACTIVE_GEN"
+
+    # If a reader pin exists on gen-abandoned, retiring it is blocked
+    r.zadd(gen_readers_key(acc_1, "gen-abandoned"), {"r-stale": 9_999_999_999_999})
+    with pytest.raises(RedisFenceError) as exc_rdr:
+        retire_abandoned_generation(r, account_id=acc_1, lease=lease2, fencing_gen=2, gen_id="gen-abandoned")
+    assert exc_rdr.value.code == "READERS_STILL_ACTIVE"
+    r.delete(gen_readers_key(acc_1, "gen-abandoned"))
+
+    # With zero readers and stale fence 1 < 2, gen-abandoned is safely retired and cleaned up
+    res = retire_abandoned_generation(r, account_id=acc_1, lease=lease2, fencing_gen=2, gen_id="gen-abandoned")
+    assert res == "RETIRED"
+    assert r.hget(gen_meta_key(acc_1, "gen-abandoned"), "build_status") == "RETIRED"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-live"
+
+    clean_res = cleanup_generation(r, account_id=acc_1, gen_id="gen-abandoned", grace_ms=0)
+    assert clean_res.deleted_keys_count >= 2
+    assert r.exists(gen_meta_key(acc_1, "gen-abandoned")) == 0
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-live"

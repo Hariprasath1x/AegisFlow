@@ -599,3 +599,288 @@ def test_publish_self_replacement_rejected_without_partial_mutation(seeded_phase
         assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
         assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
         assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "RETIRED"
+
+
+# ============================================================================
+# 5. IMPL-01: Safe Ordering, Lost-Response Idempotency & Reconciliation (FakeRedis + Lua)
+# ============================================================================
+
+
+def _fake_redis_and_lease(acc_id, fencing_gen=1, lock_token="tok-1"):
+    import fakeredis
+    from types import SimpleNamespace
+    from ingestion.redis_generations import gen_feat_key, gen_key_family
+
+    r = fakeredis.FakeRedis(decode_responses=True)
+    r.set(account_lock_key(acc_id), lock_token, px=30_000)
+    r.hset(account_ptr_key(acc_id), mapping={"fencing_gen": str(fencing_gen), "owner_token": lock_token})
+    lease = SimpleNamespace(token=lock_token, assert_held=lambda: None)
+    return r, lease
+
+
+def _seed_ready_gen(r, acc_id, gen_id, *, fencing_gen=1, lock_token="tok-1", ckpt=1, digest=None):
+    from ingestion.redis_generations import GenerationBuildResult, gen_feat_key, gen_key_family
+
+    dig = digest or ("a" * 64)
+    r.hset(
+        gen_meta_key(acc_id, gen_id),
+        mapping={
+            "account_id": str(acc_id).lower(),
+            "generation_id": gen_id,
+            "build_status": "READY",
+            "source_checkpoint_seq": str(ckpt),
+            "source_fencing_gen": str(fencing_gen),
+            "owner_token": lock_token,
+            "expected_key_family": gen_key_family(acc_id, gen_id),
+            "canonical_digest": dig,
+        },
+    )
+    r.hset(
+        gen_feat_key(acc_id, gen_id),
+        mapping={
+            "checkpoint_seq": str(ckpt),
+            "committed_ts_us": "100000000",
+            "w_count": "1",
+            "w_mean_minor": "1000",
+            "w_m2_minor": "0",
+            "max_amt_minor": "1000",
+        },
+    )
+    return GenerationBuildResult(
+        account_id=acc_id,
+        generation_id=gen_id,
+        source_checkpoint_seq=ckpt,
+        source_fencing_gen=fencing_gen,
+        canonical_digest=dig,
+        expected_pending_count=0,
+        expected_zset_counts={"1m": 0, "1h": 0, "24h": 0, "7d": 0, "30d": 0},
+        build_status="READY",
+    )
+
+
+def test_impl01_lost_response_idempotency_and_duplicate_retries():
+    """IMPL-01: Cold-start, replacement, lost-response retry, and duplicate retries."""
+    acc_1 = uuid4()
+    r, lease = _fake_redis_and_lease(acc_1, fencing_gen=1, lock_token="tok-1")
+
+    b1 = _seed_ready_gen(r, acc_1, "gen-cs", fencing_gen=1, lock_token="tok-1", ckpt=1)
+    p1 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    act_ts_1 = r.hget(gen_meta_key(acc_1, "gen-cs"), "activated_at")
+    assert p1.generation_id == "gen-cs"
+
+    # Simulated lost response + duplicate retry on cold-start
+    p1_retry = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    p1_dup = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    assert p1_retry.generation_id == "gen-cs"
+    assert p1_dup.generation_id == "gen-cs"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-cs"
+    assert r.hget(gen_meta_key(acc_1, "gen-cs"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-cs"), "activated_at") == act_ts_1
+
+    # Replacement + lost-response retry
+    b2 = _seed_ready_gen(r, acc_1, "gen-2", fencing_gen=1, lock_token="tok-1", ckpt=2, digest="b" * 64)
+    p2 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-cs")
+    ret_ts_1 = r.hget(gen_meta_key(acc_1, "gen-cs"), "retired_at")
+    act_ts_2 = r.hget(gen_meta_key(acc_1, "gen-2"), "activated_at")
+    assert p2.generation_id == "gen-2"
+
+    p2_retry = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-cs")
+    assert p2_retry.generation_id == "gen-2"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-cs"), "build_status") == "RETIRED"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "activated_at") == act_ts_2
+    assert r.hget(gen_meta_key(acc_1, "gen-cs"), "retired_at") == ret_ts_1
+
+
+def test_impl01_intermediate_state_reconciliation_and_safe_ordering():
+    """IMPL-01: Reconciles new=ACTIVE+ptr='', new=ACTIVE+ptr=old+old=ACTIVE, new=ACTIVE+ptr=new+old=ACTIVE,
+    and retry when initial publish did not execute; verifies READ_ACTIVE_FEATURES never sees RETIRED.
+    """
+    from datetime import datetime, timezone
+    from ingestion.redis_reader import read_active_features
+
+    now_utc = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    acc_1 = uuid4()
+    r, lease = _fake_redis_and_lease(acc_1, fencing_gen=1, lock_token="tok-1")
+
+    # Case A: Cold-start interrupted after new_meta=ACTIVE before ptr swap
+    b1 = _seed_ready_gen(r, acc_1, "gen-1", fencing_gen=1, lock_token="tok-1", ckpt=1)
+    r.hset(gen_meta_key(acc_1, "gen-1"), "build_status", "ACTIVE")
+    p1 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    assert p1.generation_id == "gen-1"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "activated_at") is not None
+
+    # Case B: Replacement interrupted after new_meta=ACTIVE, ptr still gen-1 (gen-1 remains ACTIVE for readers!)
+    b2 = _seed_ready_gen(r, acc_1, "gen-2", fencing_gen=1, lock_token="tok-1", ckpt=2, digest="b" * 64)
+    r.hset(gen_meta_key(acc_1, "gen-2"), "build_status", "ACTIVE")
+    snap_mid = read_active_features(r, acc_1, current_ts=now_utc)
+    assert snap_mid.generation_id == "gen-1"
+    p2 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert p2.generation_id == "gen-2"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "RETIRED"
+
+    # Case C: Replacement interrupted after ptr swap to gen-3 while gen-2 remains ACTIVE
+    b3 = _seed_ready_gen(r, acc_1, "gen-3", fencing_gen=1, lock_token="tok-1", ckpt=3, digest="c" * 64)
+    r.hset(gen_meta_key(acc_1, "gen-3"), "build_status", "ACTIVE")
+    r.hset(account_ptr_key(acc_1), "active_gen", "gen-3")
+    snap_new = read_active_features(r, acc_1, current_ts=now_utc)
+    assert snap_new.generation_id == "gen-3"
+    p3 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b3, expected_prior_gen="gen-2")
+    assert p3.generation_id == "gen-3"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-3"
+    assert r.hget(gen_meta_key(acc_1, "gen-3"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "RETIRED"
+
+    # Case D: Retry after initial attempt did not execute (bad expected_prior_gen)
+    b4 = _seed_ready_gen(r, acc_1, "gen-4", fencing_gen=1, lock_token="tok-1", ckpt=4, digest="d" * 64)
+    with pytest.raises(RedisFenceError) as exc_bad_prior:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b4, expected_prior_gen="gen-2")
+    assert exc_bad_prior.value.code == "PTR_ACTIVE_GEN_MISMATCH"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-3"
+    assert r.hget(gen_meta_key(acc_1, "gen-4"), "build_status") == "READY"
+    p4 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b4, expected_prior_gen="gen-3")
+    assert p4.generation_id == "gen-4"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-4"
+    assert r.hget(gen_meta_key(acc_1, "gen-3"), "build_status") == "RETIRED"
+
+
+def test_impl01_rejects_inconsistent_missing_stale_and_mismatched_states():
+    """IMPL-01: Fail closed on READY+ptr==new, missing new_meta, wrong gen_id, stale fence,
+    wrong owner_token, and wrong expected_prior_gen without mutating Redis state.
+    """
+    acc_1 = uuid4()
+    r, lease = _fake_redis_and_lease(acc_1, fencing_gen=2, lock_token="tok-2")
+
+    b1 = _seed_ready_gen(r, acc_1, "gen-1", fencing_gen=2, lock_token="tok-2", ckpt=1)
+    publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+
+    b2 = _seed_ready_gen(r, acc_1, "gen-2", fencing_gen=2, lock_token="tok-2", ckpt=2, digest="b" * 64)
+
+    # 1. READY while ptr already references gen-2 -> INCONSISTENT_PTR_STATE
+    r.hset(account_ptr_key(acc_1), "active_gen", "gen-2")
+    with pytest.raises(RedisFenceError) as exc_inc:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_inc.value.code == "INCONSISTENT_PTR_STATE"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+    r.hset(account_ptr_key(acc_1), "active_gen", "gen-1")
+
+    # 2. Wrong generation_id in meta -> GEN_ID_MISMATCH
+    r.hset(gen_meta_key(acc_1, "gen-2"), "generation_id", "gen-other")
+    with pytest.raises(RedisFenceError) as exc_gid:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_gid.value.code == "GEN_ID_MISMATCH"
+    r.hset(gen_meta_key(acc_1, "gen-2"), "generation_id", "gen-2")
+
+    # 3. Stale fencing generation -> STALE_FENCING_GEN
+    b_stale = _seed_ready_gen(r, acc_1, "gen-stale", fencing_gen=1, lock_token="tok-2", ckpt=2, digest="e" * 64)
+    with pytest.raises(RedisFenceError) as exc_stale:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b_stale, expected_prior_gen="gen-1")
+    assert exc_stale.value.code == "STALE_FENCING_GEN"
+
+    # 4. Wrong owner_token in meta -> OWNER_TOKEN_MISMATCH
+    r.hset(gen_meta_key(acc_1, "gen-2"), "owner_token", "other-owner")
+    with pytest.raises(RedisFenceError) as exc_own:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_own.value.code == "OWNER_TOKEN_MISMATCH"
+    r.hset(gen_meta_key(acc_1, "gen-2"), "owner_token", "tok-2")
+
+    # 5. Missing new_meta -> MISSING_NEW_META
+    r.delete(gen_meta_key(acc_1, "gen-2"))
+    with pytest.raises(RedisFenceError) as exc_miss:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_miss.value.code == "MISSING_NEW_META"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+
+
+def test_impl01_old_generation_metadata_identity_and_status_validation():
+    """IMPL-01 Part C: Validate old_meta.generation_id == expected_prior_gen and old_meta.build_status == 'ACTIVE'
+    in normal replacement, and old_meta identity in pointer-switched reconciliation / lost-response retry.
+    """
+    acc_1 = uuid4()
+    r, lease = _fake_redis_and_lease(acc_1, fencing_gen=1, lock_token="tok-1")
+
+    # Cold-start publish + cold-start retry
+    b1 = _seed_ready_gen(r, acc_1, "gen-1", fencing_gen=1, lock_token="tok-1", ckpt=1)
+    publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    p1_retry = publish_generation(r, account_id=acc_1, lease=lease, build_result=b1, expected_prior_gen="")
+    assert p1_retry.generation_id == "gen-1"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+
+    b2 = _seed_ready_gen(r, acc_1, "gen-2", fencing_gen=1, lock_token="tok-1", ckpt=2, digest="b" * 64)
+
+    # 1. Old metadata generation_id mismatch -> OLD_GEN_ID_MISMATCH
+    r.hset(gen_meta_key(acc_1, "gen-1"), "generation_id", "wrong-old-gen")
+    with pytest.raises(RedisFenceError) as exc_old_gid:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_old_gid.value.code == "OLD_GEN_ID_MISMATCH"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+
+    # 2. Old metadata missing generation_id -> OLD_GEN_ID_MISMATCH
+    r.hdel(gen_meta_key(acc_1, "gen-1"), "generation_id")
+    with pytest.raises(RedisFenceError) as exc_old_miss_gid:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_old_miss_gid.value.code == "OLD_GEN_ID_MISMATCH"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+    r.hset(gen_meta_key(acc_1, "gen-1"), "generation_id", "gen-1")
+
+    # 3. Old metadata READY while ptr references it -> INVALID_OLD_META_STATUS
+    r.hset(gen_meta_key(acc_1, "gen-1"), "build_status", "READY")
+    with pytest.raises(RedisFenceError) as exc_old_ready:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_old_ready.value.code == "INVALID_OLD_META_STATUS"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "READY"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+
+    # 4. Old metadata BUILDING while ptr references it -> INVALID_OLD_META_STATUS
+    r.hset(gen_meta_key(acc_1, "gen-1"), "build_status", "BUILDING")
+    with pytest.raises(RedisFenceError) as exc_old_bld:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert exc_old_bld.value.code == "INVALID_OLD_META_STATUS"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-1"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "BUILDING"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "READY"
+
+    # 5. Valid ACTIVE old generation replacement succeeds
+    r.hset(gen_meta_key(acc_1, "gen-1"), "build_status", "ACTIVE")
+    p2 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert p2.generation_id == "gen-2"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "RETIRED"
+
+    # 6. Valid RETIRED old generation lost-response retry succeeds
+    p2_retry = publish_generation(r, account_id=acc_1, lease=lease, build_result=b2, expected_prior_gen="gen-1")
+    assert p2_retry.generation_id == "gen-2"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-2"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-1"), "build_status") == "RETIRED"
+
+    # 7. Reconciliation path also rejects old_meta generation_id mismatch, then succeeds when valid
+    b3 = _seed_ready_gen(r, acc_1, "gen-3", fencing_gen=1, lock_token="tok-1", ckpt=3, digest="c" * 64)
+    r.hset(gen_meta_key(acc_1, "gen-3"), "build_status", "ACTIVE")
+    r.hset(account_ptr_key(acc_1), "active_gen", "gen-3")
+    r.hset(gen_meta_key(acc_1, "gen-2"), "generation_id", "wrong-gen-2")
+    with pytest.raises(RedisFenceError) as exc_rec_gid:
+        publish_generation(r, account_id=acc_1, lease=lease, build_result=b3, expected_prior_gen="gen-2")
+    assert exc_rec_gid.value.code == "OLD_GEN_ID_MISMATCH"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "ACTIVE"
+
+    r.hset(gen_meta_key(acc_1, "gen-2"), "generation_id", "gen-2")
+    p3 = publish_generation(r, account_id=acc_1, lease=lease, build_result=b3, expected_prior_gen="gen-2")
+    assert p3.generation_id == "gen-3"
+    assert r.hget(account_ptr_key(acc_1), "active_gen") == "gen-3"
+    assert r.hget(gen_meta_key(acc_1, "gen-3"), "build_status") == "ACTIVE"
+    assert r.hget(gen_meta_key(acc_1, "gen-2"), "build_status") == "RETIRED"
