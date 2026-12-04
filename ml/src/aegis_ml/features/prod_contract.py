@@ -27,6 +27,9 @@ from aegis_ml.features.stage_3_4_2_features import compute_stage_3_4_2_behaviora
 FEATURE_SCHEMA_VERSION = "mvp_prod_v2_core"
 TRAINING_MANIFEST = "core_train"
 
+EXTENDED_FEATURE_SCHEMA_VERSION = "mvp_prod_v2_extended"
+EXTENDED_TRAINING_MANIFEST = "extended_train"
+
 MVP_PROD_V2_CORE_FEATURES: tuple[str, ...] = (
     # Group 1: 14 M2 IEEE-compatible active features
     "txn_count_1m",
@@ -55,6 +58,31 @@ MVP_PROD_V2_CORE_FEATURES: tuple[str, ...] = (
     "prior_amount_std",
     "amount_to_prior_max_ratio",
 )
+
+B2_FEATURES: tuple[str, ...] = (
+    # Group 4: 3 Strictly-prior (ts < t) 30d rolling account-scoped B2 features
+    "prior_txn_count_30d",
+    "prior_amount_sum_minor_30d",
+    "prior_amount_mean_30d",
+)
+
+MVP_PROD_V2_EXTENDED_FEATURES: tuple[str, ...] = MVP_PROD_V2_CORE_FEATURES + B2_FEATURES
+
+SUPPORTED_PROD_MANIFESTS: dict[str, tuple[tuple[str, ...], str]] = {
+    FEATURE_SCHEMA_VERSION: (MVP_PROD_V2_CORE_FEATURES, TRAINING_MANIFEST),
+    EXTENDED_FEATURE_SCHEMA_VERSION: (MVP_PROD_V2_EXTENDED_FEATURES, EXTENDED_TRAINING_MANIFEST),
+}
+
+
+def get_prod_manifest(schema_version: str = FEATURE_SCHEMA_VERSION) -> dict[str, Any]:
+    """Return canonical manifest metadata for a supported production schema version."""
+    if schema_version not in SUPPORTED_PROD_MANIFESTS:
+        raise ValueError(
+            f"Unsupported feature_schema_version {schema_version!r}; "
+            f"expected one of {sorted(SUPPORTED_PROD_MANIFESTS)}"
+        )
+    cols, train_manifest = SUPPORTED_PROD_MANIFESTS[schema_version]
+    return prod_feature_manifest(schema_version, cols, training_manifest=train_manifest)
 
 
 def prod_feature_manifest(
@@ -125,8 +153,15 @@ def build_core_matrix(
     mapping: Mapping[str, Mapping[str, float]] | None = None,
     fit_df: pd.DataFrame | None = None,
     entity_column: str = "account_id",
+    manifest_name: str = FEATURE_SCHEMA_VERSION,
 ) -> tuple[pd.DataFrame, dict[str, dict[str, float]]]:
-    """Assemble the 23-feature `mvp_prod_v2_core` / `core_train` offline matrix."""
+    """Assemble the `mvp_prod_v2_core` (23) or `mvp_prod_v2_extended` (26) offline matrix."""
+    if manifest_name not in SUPPORTED_PROD_MANIFESTS:
+        raise ValueError(
+            f"Unsupported feature_schema_version {manifest_name!r}; "
+            f"expected one of {sorted(SUPPORTED_PROD_MANIFESTS)}"
+        )
+    target_cols = SUPPORTED_PROD_MANIFESTS[manifest_name][0]
     for req in (as_of_column, "amount", "channel", entity_column):
         if req not in df.columns:
             raise KeyError(f"Required column {req!r} missing from input DataFrame")
@@ -144,8 +179,13 @@ def build_core_matrix(
         fitted_mapping = fit_channel_encoder(df)
 
     if len(df) == 0:
-        empty = pd.DataFrame({col: np.array([], dtype=float) for col in MVP_PROD_V2_CORE_FEATURES}, index=df.index)
-        return empty, fitted_mapping
+        empty_cols: dict[str, np.ndarray] = {}
+        for col in target_cols:
+            if col in ("prior_txn_count_30d", "prior_amount_sum_minor_30d"):
+                empty_cols[col] = np.array([], dtype=np.int64)
+            else:
+                empty_cols[col] = np.array([], dtype=float)
+        return pd.DataFrame(empty_cols, index=df.index), fitted_mapping
 
     work = df.copy(deep=False)
     if as_of_column != "ts":
@@ -200,16 +240,42 @@ def build_core_matrix(
     beh_df.index = df.index
 
     pit_cols = list(MVP_PROD_V2_CORE_FEATURES[:14])
+    beh_cols = ["prior_velocity_ratio_1h_to_7d", "prior_amount_std", "amount_to_prior_max_ratio"]
+    if manifest_name == EXTENDED_FEATURE_SCHEMA_VERSION:
+        beh_cols = beh_cols + list(B2_FEATURES)
     combined = pd.concat(
         [
             pit[pit_cols],
             stateless[["amount", "log_amount", "amount_cents", "cat__channel"]],
             stats_df[["prior_txn_count", "amount_to_prior_mean_ratio"]],
-            beh_df[["prior_velocity_ratio_1h_to_7d", "prior_amount_std", "amount_to_prior_max_ratio"]],
+            beh_df[beh_cols],
         ],
         axis=1,
     )
-    return combined[list(MVP_PROD_V2_CORE_FEATURES)].astype(float), fitted_mapping
+    out_df = combined[list(target_cols)].copy()
+    int_cols = {"prior_txn_count_30d", "prior_amount_sum_minor_30d"}
+    for col in out_df.columns:
+        out_df[col] = out_df[col].astype(np.int64 if col in int_cols else float)
+    return out_df, fitted_mapping
+
+
+def build_extended_matrix(
+    df: pd.DataFrame,
+    *,
+    as_of_column: str = "ts",
+    mapping: Mapping[str, Mapping[str, float]] | None = None,
+    fit_df: pd.DataFrame | None = None,
+    entity_column: str = "account_id",
+) -> tuple[pd.DataFrame, dict[str, dict[str, float]]]:
+    """Assemble the 26-feature `mvp_prod_v2_extended` / `extended_train` offline matrix."""
+    return build_core_matrix(
+        df,
+        as_of_column=as_of_column,
+        mapping=mapping,
+        fit_df=fit_df,
+        entity_column=entity_column,
+        manifest_name=EXTENDED_FEATURE_SCHEMA_VERSION,
+    )
 
 
 def compute_online_core_features(
@@ -220,8 +286,12 @@ def compute_online_core_features(
     committed_state: Mapping[str, Any] | None = None,
     prior_vel_1h_count: int = 0,
     prior_vel_7d_count: int = 0,
+    prior_txn_count_30d: int | None = None,
+    prior_amount_sum_minor_30d: int | None = None,
+    prior_amount_mean_30d: float | None = None,
+    feature_schema_version: str = FEATURE_SCHEMA_VERSION,
 ) -> dict[str, float]:
-    """Compute all 23 `mvp_prod_v2_core` features online via Redis Lua + committed behavioral state."""
+    """Compute `mvp_prod_v2_core` (23) or `mvp_prod_v2_extended` (26) features online."""
     from ingestion import online_features
 
     txn_dict = txn.model_dump() if hasattr(txn, "model_dump") else dict(txn)
@@ -273,4 +343,16 @@ def compute_online_core_features(
         "prior_amount_std": prior_std,
         "amount_to_prior_max_ratio": prior_max_ratio,
     }
+    if feature_schema_version == EXTENDED_FEATURE_SCHEMA_VERSION:
+        c30 = int(prior_txn_count_30d or 0)
+        s30 = int(prior_amount_sum_minor_30d or 0)
+        if prior_amount_mean_30d is not None:
+            m30 = float(prior_amount_mean_30d)
+        else:
+            m30 = float((s30 / 100.0) / c30) if c30 > 0 else float("nan")
+        out["prior_txn_count_30d"] = int(c30)
+        out["prior_amount_sum_minor_30d"] = int(s30)
+        out["prior_amount_mean_30d"] = float(m30)
+    elif feature_schema_version != FEATURE_SCHEMA_VERSION:
+        raise ValueError(f"Unsupported feature_schema_version {feature_schema_version!r}")
     return out

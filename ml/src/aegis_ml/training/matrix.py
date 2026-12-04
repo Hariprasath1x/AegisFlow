@@ -192,6 +192,17 @@ CATEGORICAL = [
     "region",
 ]
 
+# Benchmark-specific feature exclusion inventory (Phase D)
+# Explains why each feature is excluded from the active IEEE-CIS booster matrix:
+BENCHMARK_EXCLUDED_FEATURES: dict[str, str] = {
+    "distinct_ips_24h": "IEEE-CIS benchmark lacks IP address data; all values constant 0.0.",
+    "ip_accounts_7d": "IEEE-CIS benchmark lacks IP address data; all values constant 0.0.",
+    "graph_component_size": "Historical entity graph snapshots unavailable for benchmark; constant 1.0 default.",
+    "graph_dist_to_fraud": "Historical entity graph snapshots unavailable for benchmark; constant -1.0 default.",
+    "graph_risk_rank": "Historical entity graph snapshots unavailable for benchmark; constant 0.0 default.",
+    "graph_device_degree": "Historical entity graph snapshots unavailable for benchmark; all values NaN/unavailable.",
+}
+
 
 def load_transactions(path: pathlib.Path | str = PROCESSED / "ieee_transactions.parquet") -> pd.DataFrame:
     """Load canonical transactions Parquet file."""
@@ -204,12 +215,17 @@ def load_transactions(path: pathlib.Path | str = PROCESSED / "ieee_transactions.
     return pd.read_parquet(path_obj)
 
 
-def feature_names() -> list[str]:
+def feature_names(active_only: bool = False) -> list[str]:
     """Declared features + graph features + encoded categoricals, in a FIXED order.
 
     The order is persisted with the model: a column shuffle between training and
     serving is silent and catastrophic. Deduplication guarantees no duplicate
     column names while preserving exact declaration ordering.
+
+    Args:
+        active_only: If True, filters out dead/constant features identified in
+                     BENCHMARK_EXCLUDED_FEATURES (22 informative active features).
+                     Defaults to False (all 28 features) preserving backward compatibility.
     """
     raw = (
         [f.name for f in FEATURES]
@@ -228,6 +244,8 @@ def feature_names() -> list[str]:
         if x not in seen:
             seen.add(x)
             names.append(x)
+    if active_only:
+        names = [x for x in names if x not in BENCHMARK_EXCLUDED_FEATURES]
     return names
 
 
