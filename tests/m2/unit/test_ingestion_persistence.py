@@ -391,3 +391,65 @@ def test_pgstore_atomic_rollback_on_failed_edge_upsert(pg_store_with_account):
 
     finally:
         sys.modules["ingestion.persistence"].edges_for = original_edges_for
+
+
+def test_impl02_pgstore_fetch_reconstructs_historical_future_dated_record(monkeypatch):
+    """IMPL-02: PgStore._fetch_transaction / get() reconstructs persisted records even if
+    occurred_at is > 300s ahead of the current clock, and normalizes to UTC.
+    """
+    from datetime import timedelta
+    from ingestion import schemas
+
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+
+    txn_id = uuid4()
+    acc_id = uuid4()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    future_ist = datetime(2026, 12, 10, 17, 30, 0, tzinfo=ist)
+
+    row_map = {
+        "txn_id": txn_id,
+        "occurred_at": future_ist,
+        "account_id": acc_id,
+        "destination_account_id": None,
+        "counterparty_id": None,
+        "merchant_id": None,
+        "device_id": None,
+        "ip_id": None,
+        "amount": Decimal("42.50"),
+        "currency": "USD",
+        "channel": "card",
+    }
+
+    class _MockResult:
+        def mappings(self):
+            return self
+
+        def one_or_none(self):
+            return row_map
+
+    class _MockConn:
+        def execute(self, *_args, **_kwargs):
+            return _MockResult()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _MockEngine:
+        def connect(self):
+            return _MockConn()
+
+    store = PgStore.__new__(PgStore)
+    store.engine = _MockEngine()
+    store._has_m1_cols = True
+    store._has_dest_account = True
+
+    reconstructed = store.get(txn_id)
+    assert reconstructed is not None
+    assert reconstructed.id == txn_id
+    assert reconstructed.ts == datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    assert reconstructed.ts.tzinfo == timezone.utc

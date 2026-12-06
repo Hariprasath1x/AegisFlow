@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
 from aegis_ml.features.prod_contract import (
+    FEATURE_SCHEMA_VERSION,
     frequency_encoding_sha256,
-    prod_feature_manifest,
+    get_prod_manifest,
     validate_model_manifest_compatibility,
 )
 
@@ -60,7 +62,11 @@ def load_model_bundle(
     if mlflow_module is None:
         import mlflow as mlflow_module  # noqa: N811
 
-    manifest = dict(serving_manifest) if serving_manifest is not None else prod_feature_manifest()
+    manifest = (
+        dict(serving_manifest)
+        if serving_manifest is not None
+        else get_prod_manifest(os.getenv("SERVING_FEATURE_SCHEMA_VERSION", FEATURE_SCHEMA_VERSION))
+    )
     try:
         mv = client.get_model_version_by_alias(model_name, alias)
     except Exception as exc:

@@ -466,3 +466,65 @@ def test_metrics_endpoint(client_env):
     content = res.text
     assert "af_transactions_total" in content
     assert "af_online_feature_seconds" in content
+
+
+def test_impl02_api_timestamp_422_and_utc_normalization(client_env, monkeypatch):
+    """IMPL-02: API returns HTTP 422 for naive / >300s future timestamps and stores UTC-normalized ts."""
+    from datetime import timedelta
+    from ingestion import schemas
+
+    client, store, _, known_account, _ = client_env
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+    headers = {"X-Service-Key": config.SERVICE_KEY}
+
+    # Naive timestamp -> HTTP 422
+    res_naive = client.post(
+        "/api/v1/transactions",
+        json={
+            "id": str(uuid4()),
+            "ts": "2026-12-04T12:00:00",
+            "account_id": str(known_account),
+            "amount": "25.00",
+            "currency": "USD",
+            "channel": "card",
+        },
+        headers=headers,
+    )
+    assert res_naive.status_code == 422
+
+    # 301s in the future -> HTTP 422
+    res_future = client.post(
+        "/api/v1/transactions",
+        json={
+            "id": str(uuid4()),
+            "ts": (fixed_now + timedelta(seconds=301)).isoformat(),
+            "account_id": str(known_account),
+            "amount": "25.00",
+            "currency": "USD",
+            "channel": "card",
+        },
+        headers=headers,
+    )
+    assert res_future.status_code == 422
+
+    # Valid non-UTC offset (+05:30) -> HTTP 201 and normalized to UTC in persisted TransactionIn
+    txn_id = uuid4()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    res_ok = client.post(
+        "/api/v1/transactions",
+        json={
+            "id": str(txn_id),
+            "ts": datetime(2026, 12, 4, 17, 30, 0, tzinfo=ist).isoformat(),
+            "account_id": str(known_account),
+            "amount": "25.00",
+            "currency": "USD",
+            "channel": "card",
+        },
+        headers=headers,
+    )
+    assert res_ok.status_code == 201
+    stored = store.get(txn_id)
+    assert stored is not None
+    assert stored.ts == fixed_now
+    assert stored.ts.tzinfo == timezone.utc

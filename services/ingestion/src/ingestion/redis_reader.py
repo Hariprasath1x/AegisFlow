@@ -124,6 +124,9 @@ class ActiveGenerationSnapshot:
     w_m2_minor: float
     max_amt_minor: int
     vel_counts: dict[str, int]
+    prior_txn_count_30d: int = 0
+    prior_amount_sum_minor_30d: int = 0
+    prior_amount_mean_30d: float = float("nan")
 
     def committed_state(self) -> dict[str, Any]:
         """Return committed Welford state dictionary for Phase 7 core feature computation."""
@@ -144,6 +147,42 @@ def _parse_hgetall(flat: Any) -> dict[str, str]:
         return {_decode_str(k): _decode_str(v) for k, v in flat.items()}
     items = list(flat)
     return {_decode_str(items[i]): _decode_str(items[i + 1]) for i in range(0, len(items) - 1, 2)}
+
+
+def _parse_vel_30d_members(raw_members: Any) -> tuple[int, int, float]:
+    """Parse canonical `{txn_id}|{ts_us}|{amount_minor}` members from `vel:30d` fail-closed."""
+    seen_txns: set[str] = set()
+    sum_minor = 0
+    for raw in raw_members or ():
+        member = _decode_str(raw)
+        parts = member.split("|")
+        if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2]:
+            raise ActiveGenerationError(
+                "MALFORMED_VEL_MEMBER",
+                f"Malformed vel:30d member {member!r}: expected 'txn_id|ts_us|amount_minor'",
+            )
+        txn_id_s, ts_s, amt_s = parts
+        try:
+            int(ts_s)
+            amt_minor = int(amt_s)
+        except ValueError as exc:
+            raise ActiveGenerationError(
+                "MALFORMED_VEL_MEMBER",
+                f"Non-integer timestamp or amount_minor in vel:30d member {member!r}",
+            ) from exc
+        if amt_minor <= 0:
+            raise ActiveGenerationError(
+                "MALFORMED_VEL_MEMBER",
+                f"Non-positive amount_minor in vel:30d member {member!r}",
+            )
+        if txn_id_s in seen_txns:
+            continue
+        seen_txns.add(txn_id_s)
+        sum_minor += amt_minor
+
+    count = len(seen_txns)
+    mean_major = float((sum_minor / 100.0) / count) if count > 0 else float("nan")
+    return count, sum_minor, mean_major
 
 
 def read_active_features(
@@ -196,6 +235,7 @@ def read_active_features(
         committed_ts_us = int(committed_raw) if committed_raw != "" else None
         vel_windows = ("1m", "1h", "24h", "7d", "30d")
         vel_counts = {w: len(res[3 + idx]) for idx, w in enumerate(vel_windows)}
+        cnt_30d, sum_minor_30d, mean_30d = _parse_vel_30d_members(res[7])
 
         return ActiveGenerationSnapshot(
             account_id=account_id,
@@ -207,6 +247,9 @@ def read_active_features(
             w_m2_minor=float(feat_map["w_m2_minor"]),
             max_amt_minor=int(feat_map["max_amt_minor"]),
             vel_counts=vel_counts,
+            prior_txn_count_30d=cnt_30d,
+            prior_amount_sum_minor_30d=sum_minor_30d,
+            prior_amount_mean_30d=mean_30d,
         )
 
     raise ActiveGenerationError("RETRY_EXHAUSTED", f"Active generation swapped repeatedly for account {account_id}")
@@ -274,14 +317,22 @@ def assemble_online_core_vector(
     is_duplicate: bool = False,
     channel_mapping: Mapping[str, float] | None = None,
     max_retries: int = 5,
-) -> tuple[dict[str, float | None], ActiveGenerationSnapshot]:
-    """Build the 23-feature `mvp_prod_v2_core` vector from READ_ACTIVE_FEATURES + online_features.
+    feature_schema_version: str = "mvp_prod_v2_core",
+) -> tuple[dict[str, int | float | None], ActiveGenerationSnapshot]:
+    """Build `mvp_prod_v2_core` (23) or `mvp_prod_v2_extended` (26) vector from READ_ACTIVE_FEATURES + online_features.
 
     Converts `NaN` values to `None` (`null` on JSON wire) per ADR-0006 §12.
     """
     from aegis_ml.features import definitions as D
-    from aegis_ml.features.prod_contract import MVP_PROD_V2_CORE_FEATURES
+    from aegis_ml.features.prod_contract import (
+        EXTENDED_FEATURE_SCHEMA_VERSION,
+        FEATURE_SCHEMA_VERSION,
+        MVP_PROD_V2_CORE_FEATURES,
+    )
     from ingestion import online_features
+
+    if feature_schema_version not in (FEATURE_SCHEMA_VERSION, EXTENDED_FEATURE_SCHEMA_VERSION):
+        raise ValueError(f"Unsupported feature_schema_version {feature_schema_version!r}")
 
     snap = read_active_features(r, txn.account_id, current_ts=txn.ts, max_retries=max_retries)
     if m2_feats is not None:
@@ -307,7 +358,7 @@ def assemble_online_core_vector(
         float(amt_minor / snap.max_amt_minor) if (wc > 0 and snap.max_amt_minor > 0) else float("nan")
     )
 
-    raw_feats: dict[str, float] = {
+    raw_feats: dict[str, int | float] = {
         **{k: float(base_m2[k]) for k in MVP_PROD_V2_CORE_FEATURES[:14]},
         "amount": amt_float,
         "log_amount": float(math.log1p(amt_float)),
@@ -319,8 +370,17 @@ def assemble_online_core_vector(
         "prior_amount_std": prior_std,
         "amount_to_prior_max_ratio": prior_max_ratio,
     }
-    wire_feats: dict[str, float | None] = {
-        k: (None if isinstance(v, float) and math.isnan(v) else float(v))
+    if feature_schema_version == EXTENDED_FEATURE_SCHEMA_VERSION:
+        raw_feats["prior_txn_count_30d"] = int(snap.prior_txn_count_30d)
+        raw_feats["prior_amount_sum_minor_30d"] = int(snap.prior_amount_sum_minor_30d)
+        raw_feats["prior_amount_mean_30d"] = float(snap.prior_amount_mean_30d)
+
+    wire_feats: dict[str, int | float | None] = {
+        k: (
+            int(v)
+            if isinstance(v, int) and not isinstance(v, bool)
+            else (None if isinstance(v, float) and math.isnan(v) else float(v))
+        )
         for k, v in raw_feats.items()
     }
     return wire_feats, snap

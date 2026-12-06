@@ -27,7 +27,12 @@ from ingestion.persistence import (
     LegacyReconstructionError,
 )
 from ingestion.redis_reader import ActiveGenerationError, assemble_online_core_vector
-from ingestion.schemas import TransactionIn, TransactionOut, compare_canonical_fields
+from ingestion.schemas import (
+    TransactionIn,
+    TransactionIngestRequest,
+    TransactionOut,
+    compare_canonical_fields,
+)
 
 router = APIRouter()
 
@@ -106,7 +111,7 @@ def verify_service_key(
     response_model=TransactionOut,
 )
 def ingest_transaction(
-    t: TransactionIn,
+    t: TransactionIngestRequest,
     response: Response,
     request: Request,
 ) -> TransactionOut:
@@ -236,6 +241,7 @@ def ingest_transaction(
                 t,
                 m2_feats=m2_feats,
                 is_duplicate=not inserted,
+                feature_schema_version=config.FEATURE_SCHEMA_VERSION,
             )
         except ActiveGenerationError as exc:
             logger.error(f"Active generation read failed for transaction {t.id}: {exc}")

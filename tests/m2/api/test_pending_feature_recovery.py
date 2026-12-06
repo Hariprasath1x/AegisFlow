@@ -652,3 +652,52 @@ def test_expired_recovery_lease_fences_stale_reset_and_stale_replay(
         assert int(r.hget(f"feat:acct:{acc_other}", "w_count")) == 1
     finally:
         deps.reset_deps()
+
+
+def test_impl02_recovery_loads_historical_future_dated_raw_payload(monkeypatch):
+    """IMPL-02: _fetch_api_transactions reconstructs and UTC-normalizes persisted raw_payload
+    even when its timestamp is > 300s ahead of the current clock.
+    """
+    from datetime import timedelta
+    from ingestion import schemas
+    from ingestion.recovery import _fetch_api_transactions
+
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+
+    txn_id = uuid4()
+    acc_id = uuid4()
+    ist = timezone(timedelta(hours=5, minutes=30))
+    future_ist = datetime(2026, 12, 10, 17, 30, 0, tzinfo=ist)
+    raw_payload = {
+        "id": str(txn_id),
+        "ts": future_ist.isoformat(),
+        "account_id": str(acc_id),
+        "amount": "55.00",
+        "currency": "USD",
+        "channel": "card",
+    }
+
+    class _MockResult:
+        def fetchall(self):
+            return [(raw_payload,)]
+
+    class _MockConn:
+        def execute(self, *_args, **_kwargs):
+            return _MockResult()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+    class _MockEngine:
+        def connect(self):
+            return _MockConn()
+
+    txns = _fetch_api_transactions(_MockEngine(), account_id=acc_id, lookback_seconds=None)
+    assert len(txns) == 1
+    assert txns[0].id == txn_id
+    assert txns[0].ts == datetime(2026, 12, 10, 12, 0, 0, tzinfo=timezone.utc)
+    assert txns[0].ts.tzinfo == timezone.utc

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 from typing_extensions import Self
@@ -10,6 +10,12 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from aegis_ml.features import definitions as D
+from ingestion import config
+
+
+def _current_utc_time() -> datetime:
+    """Return current timezone-aware UTC timestamp (isolated for deterministic testing)."""
+    return datetime.now(timezone.utc)
 
 
 def compare_canonical_fields(a: TransactionIn, b: TransactionIn) -> bool:
@@ -71,10 +77,10 @@ class TransactionIn(BaseModel):
     @field_validator("ts")
     @classmethod
     def validate_timezone_aware(cls, v: datetime) -> datetime:
-        """Reject timezone-naive timestamps to guarantee event-time correctness."""
+        """Reject timezone-naive timestamps and normalize accepted timestamps to UTC."""
         if v.tzinfo is None or v.tzinfo.utcoffset(v) is None:
             raise ValueError("Timestamp must be timezone-aware (e.g. UTC ISO 8601 string)")
-        return v
+        return v.astimezone(timezone.utc)
 
     @field_validator("amount", mode="before")
     @classmethod
@@ -111,6 +117,21 @@ class TransactionIn(BaseModel):
             "device_id": str(self.device_id) if self.device_id else None,
             "ip_id": str(self.ip_id) if self.ip_id else None,
         }
+
+
+class TransactionIngestRequest(TransactionIn):
+    """External API ingestion request schema enforcing MAX_FUTURE_SKEW."""
+
+    @field_validator("ts")
+    @classmethod
+    def validate_future_skew(cls, v: datetime) -> datetime:
+        """Reject externally submitted timestamps more than MAX_FUTURE_SKEW seconds ahead."""
+        max_allowed = _current_utc_time() + timedelta(seconds=config.MAX_FUTURE_SKEW)
+        if v > max_allowed:
+            raise ValueError(
+                f"Timestamp cannot be more than {config.MAX_FUTURE_SKEW} seconds in the future"
+            )
+        return v
 
 
 class TransactionOut(BaseModel):

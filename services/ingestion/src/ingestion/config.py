@@ -44,4 +44,6 @@ ENABLE_M4_SCORING = os.getenv("ENABLE_M4_SCORING", "false").lower() in {"1", "tr
 SCORER_URL = os.getenv("SCORER_URL", "")
 SCORER_TIMEOUT_S = float(os.getenv("SCORER_TIMEOUT_S", "0.5"))
 SCORER_SERVICE_KEY = os.getenv("SCORER_SERVICE_KEY", "")
+FEATURE_SCHEMA_VERSION = os.getenv("FEATURE_SCHEMA_VERSION", "mvp_prod_v2_core")
+MAX_FUTURE_SKEW = 300  # seconds (5 minutes, OWN-01)
 

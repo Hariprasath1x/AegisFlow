@@ -31,7 +31,8 @@ def validate_and_build_feature_df(
     if actual_keys != expected:
         raise ValueError("Feature ordering mismatch against manifest")
 
-    row: dict[str, float] = {}
+    row: dict[str, int | float] = {}
+    int_features = {"prior_txn_count_30d", "prior_amount_sum_minor_30d"}
     for name in expected:
         val = features[name]
         if val is None:
@@ -39,12 +40,15 @@ def validate_and_build_feature_df(
             continue
         if isinstance(val, bool) or not isinstance(val, (int, float, np.integer, np.floating)):
             raise ValueError(f"Feature {name!r} must be numeric or null, got {type(val).__name__}")
+        if name in int_features and isinstance(val, (int, np.integer)):
+            row[name] = int(val)
+            continue
         fval = float(val)
         if math.isinf(fval):
             raise ValueError(f"Feature {name!r} must not be infinite ({fval!r})")
         row[name] = fval
 
-    return pd.DataFrame([row], columns=expected, dtype=np.float64)
+    return pd.DataFrame([row], columns=expected)
 
 
 class ScoreRequest(BaseModel):
@@ -56,7 +60,7 @@ class ScoreRequest(BaseModel):
     amount: Decimal = Field(gt=0, max_digits=14, decimal_places=2)
     currency: str = Field(pattern=r"^[A-Z]{3}$")
     channel: Literal["card", "transfer", "wallet"]
-    features: dict[str, float | None]
+    features: dict[str, int | float | None]
 
     @field_validator("features", mode="before")
     @classmethod

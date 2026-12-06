@@ -306,3 +306,171 @@ def test_compare_canonical_fields_detects_all_conflicts():
     assert compare_canonical_fields(base, base.model_copy(update={"currency": "EUR"})) is False
     # 10. Channel mismatch
     assert compare_canonical_fields(base, base.model_copy(update={"channel": "wallet"})) is False
+
+
+# ============================================================================
+# IMPL-02: UTC Normalization and Future-Skew Validation (MAX_FUTURE_SKEW = 300s)
+# ============================================================================
+
+
+def test_impl02_base_transaction_in_allows_historical_future_ts_and_normalizes_utc(monkeypatch):
+    """IMPL-02: Base TransactionIn accepts timezone-aware timestamps > 300s ahead (for DB/recovery)
+    and normalizes them to UTC, while still rejecting naive timestamps.
+    """
+    from ingestion import schemas
+
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+
+    ist = timezone(timedelta(hours=5, minutes=30))
+    future_ist = datetime(2026, 12, 14, 17, 30, 0, tzinfo=ist)
+    t_base = TransactionIn(
+        id=uuid4(),
+        ts=future_ist,
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_base.ts == datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+    assert t_base.ts.tzinfo == timezone.utc
+
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        TransactionIn(
+            id=uuid4(),
+            ts=datetime(2026, 12, 4, 12, 0, 0),
+            account_id=uuid4(),
+            amount=Decimal("10.00"),
+            currency="USD",
+            channel="card",
+        )
+
+
+def test_impl02_utc_normalization_and_equivalent_instants(monkeypatch):
+    """IMPL-02: TransactionIngestRequest normalizes UTC, positive, negative, and equivalent instants."""
+    from ingestion import config, schemas
+    from ingestion.schemas import TransactionIngestRequest
+
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+    assert config.MAX_FUTURE_SKEW == 300
+
+    # 1. Valid UTC timestamp
+    t_utc = TransactionIngestRequest(
+        id=uuid4(),
+        ts=datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc),
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_utc.ts == fixed_now
+    assert t_utc.ts.tzinfo == timezone.utc
+
+    # 2. Positive offset (+05:30) normalized to UTC
+    ist = timezone(timedelta(hours=5, minutes=30))
+    t_pos = TransactionIngestRequest(
+        id=uuid4(),
+        ts=datetime(2026, 12, 4, 17, 30, 0, tzinfo=ist),
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_pos.ts == fixed_now
+    assert t_pos.ts.tzinfo == timezone.utc
+    assert t_pos.ts.hour == 12 and t_pos.ts.minute == 0
+
+    # 3. Negative offset (-05:00) normalized to UTC
+    est = timezone(timedelta(hours=-5))
+    t_neg = TransactionIngestRequest(
+        id=uuid4(),
+        ts=datetime(2026, 12, 4, 7, 0, 0, tzinfo=est),
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_neg.ts == fixed_now
+    assert t_neg.ts.tzinfo == timezone.utc
+
+    # 4. Equivalent instants in different offsets normalize identically
+    assert t_utc.ts == t_pos.ts == t_neg.ts
+
+
+def test_impl02_future_skew_boundaries_historical_naive_and_missing(monkeypatch):
+    """IMPL-02: TransactionIngestRequest enforces MAX_FUTURE_SKEW=300s with deterministic clock,
+    naive rejection, historical acceptance, and missing ts rejection.
+    """
+    from ingestion import schemas
+    from ingestion.schemas import TransactionIngestRequest
+
+    fixed_now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    monkeypatch.setattr(schemas, "_current_utc_time", lambda: fixed_now)
+
+    # 5. Naive timestamp rejected
+    with pytest.raises(ValidationError, match="timezone-aware"):
+        TransactionIngestRequest(
+            id=uuid4(),
+            ts=datetime(2026, 12, 4, 12, 0, 0),
+            account_id=uuid4(),
+            amount=Decimal("10.00"),
+            currency="USD",
+            channel="card",
+        )
+
+    # 6. Exactly 300s in the future -> accepted
+    t_300 = TransactionIngestRequest(
+        id=uuid4(),
+        ts=fixed_now + timedelta(seconds=300),
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_300.ts == fixed_now + timedelta(seconds=300)
+    assert t_300.ts.tzinfo == timezone.utc
+
+    # 7. 301s in the future -> rejected
+    with pytest.raises(ValidationError, match="300 seconds in the future"):
+        TransactionIngestRequest(
+            id=uuid4(),
+            ts=fixed_now + timedelta(seconds=301),
+            account_id=uuid4(),
+            amount=Decimal("10.00"),
+            currency="USD",
+            channel="card",
+        )
+
+    # 8. Just beyond 300s boundary (+300s + 1 microsecond) -> rejected
+    with pytest.raises(ValidationError, match="300 seconds in the future"):
+        TransactionIngestRequest(
+            id=uuid4(),
+            ts=fixed_now + timedelta(seconds=300, microseconds=1),
+            account_id=uuid4(),
+            amount=Decimal("10.00"),
+            currency="USD",
+            channel="card",
+        )
+
+    # 9. Historical timestamp -> accepted
+    hist = datetime(2017, 12, 2, 0, 0, 0, tzinfo=timezone.utc)
+    t_hist = TransactionIngestRequest(
+        id=uuid4(),
+        ts=hist,
+        account_id=uuid4(),
+        amount=Decimal("10.00"),
+        currency="USD",
+        channel="card",
+    )
+    assert t_hist.ts == hist
+
+    # 10. Missing ts -> rejected (required field contract preserved)
+    with pytest.raises(ValidationError):
+        TransactionIngestRequest.model_validate({
+            "id": str(uuid4()),
+            "account_id": str(uuid4()),
+            "amount": "10.00",
+            "currency": "USD",
+            "channel": "card",
+        })
