@@ -288,6 +288,8 @@ def build(
     mapping: dict | None = None,
     graph_snapshots: pd.DataFrame | None = None,
     fit_df: pd.DataFrame | None = None,
+    entity_column: str = "account_id",
+    active_only: bool = False,
 ) -> tuple[pd.DataFrame, dict]:
     """Returns (X DataFrame in feature_names() order, mapping). Point-in-time
     correctness is M2's job; this function only refuses to proceed without it.
@@ -299,6 +301,14 @@ def build(
     - `load_graph_features` owns `graph_device_degree`.
     - `encode_categoricals` owns `cat__{channel, card_network, card_type, device_type, email_domain, region}`.
     - `base` owns `amount` and `log_amount`.
+
+    Args:
+        entity_column: Column used for account-grouped velocity, account-history, and
+                       distinct_devices_24h features (default 'account_id').
+                       device_accounts_7d and graph_device_degree always use original
+                       df['account_id'].
+        active_only: If True, filters out dead/constant benchmark features (22 features).
+                     Defaults to False (all 28 features).
     """
     if as_of_column not in df.columns:
         raise KeyError(f"as_of_column {as_of_column!r} not found in input DataFrame")
@@ -306,6 +316,8 @@ def build(
         raise KeyError("Required column 'amount' missing from input DataFrame")
     if "account_id" not in df.columns:
         raise KeyError("Required column 'account_id' missing from input DataFrame")
+    if entity_column not in df.columns:
+        raise KeyError(f"Required entity column {entity_column!r} missing from input DataFrame")
 
     if mapping is not None and fit_df is not None:
         raise ValueError("Cannot supply both mapping and fit_df to build()")
@@ -313,11 +325,17 @@ def build(
         _, mapping = encode_categoricals(fit_df)
 
     # 1. Point-in-time features from M2 (owns all 19 FEATURES)
+    # If custom entity_column specified, pass temporary view with account_id mapped to entity_column
+    pit_df = df
+    if entity_column != "account_id":
+        pit_df = df.copy(deep=False)
+        pit_df["account_id"] = df[entity_column]
+
     pit_kwargs: dict[str, Any] = {"as_of_column": as_of_column}
     if graph_snapshots is not None:
         pit_kwargs["graph_snapshots"] = graph_snapshots
     pit = build_point_in_time(
-        df,
+        pit_df,
         features=FEATURES,
         **pit_kwargs,
     )
@@ -328,6 +346,15 @@ def build(
         )
     if not pit.index.equals(df.index):
         raise AssertionError("point-in-time builder altered row index alignment")
+
+    # Preserve original df['account_id'] for device_accounts_7d when using a custom entity_column
+    if entity_column != "account_id" and "device_accounts_7d" in pit.columns:
+        dev_pit = build_point_in_time(
+            df,
+            features=[f for f in FEATURES if f.name == "device_accounts_7d"],
+            **pit_kwargs,
+        )
+        pit["device_accounts_7d"] = dev_pit["device_accounts_7d"]
 
     # 2. Graph features (owns graph_device_degree)
     graph_kwargs: dict[str, Any] = {"as_of": df[as_of_column]}
@@ -361,7 +388,7 @@ def build(
     # Assemble directly from authoritative owners with zero overlapping columns
     X = pd.concat([pit, graph[["graph_device_degree"]], cats, base], axis=1)
 
-    expected_names = feature_names()
+    expected_names = feature_names(active_only=active_only)
     missing = [c for c in expected_names if c not in X.columns]
     if missing:
         raise KeyError(f"declared features missing from the built matrix: {missing}")
