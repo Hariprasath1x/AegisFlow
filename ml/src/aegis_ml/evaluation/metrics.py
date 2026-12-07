@@ -17,6 +17,8 @@ __all__ = [
     "best_threshold",
     "cohort_slices",
     "amount_bands",
+    "select_deployment_threshold",
+    "evaluate_frozen_threshold",
 ]
 
 
@@ -119,10 +121,18 @@ def pr_auc(y_true, scores) -> float:
 def lift_over(baseline_recall: float, model_recall: float) -> float:
     """Relative improvement in recall at the same FPR - the number the spec's 30%
     objective is stated in.
+
+    Mathematical contract:
+    - If baseline_recall > 0 and model_recall is finite, relative lift is:
+        (model_recall - baseline_recall) / baseline_recall
+    - If baseline_recall <= 0 (zero baseline), relative lift is mathematically
+      undefined (division by zero). It returns float('nan') to prevent reporting
+      a misleading zero or false passing metric.
+    - If either input is non-finite, returns float('nan').
     """
-    if not np.isfinite(baseline_recall) or not np.isfinite(model_recall):
-        return 0.0
-    return 0.0 if baseline_recall <= 0 else float((model_recall - baseline_recall) / baseline_recall)
+    if not np.isfinite(baseline_recall) or not np.isfinite(model_recall) or baseline_recall <= 0.0:
+        return float("nan")
+    return float((model_recall - baseline_recall) / baseline_recall)
 
 
 def cost_curve(
@@ -237,6 +247,74 @@ def cohort_slices(y_true, scores, cohorts: dict, max_fpr: float = 0.01) -> dict:
         r = recall_at_fpr(y_arr[m], s_arr[m], max_fpr)
         out[name] = {"n": n_cohort, **r}
     return out
+
+
+def select_deployment_threshold(
+    y_val,
+    scores_val,
+    max_fpr: float = 0.01,
+) -> float:
+    """Select a leakage-safe operating threshold strictly from validation data.
+
+    Enforces the max_fpr constraint on validation predictions. The selected threshold
+    is frozen before test evaluation and must not be adjusted using test feedback.
+    """
+    op = recall_at_fpr(y_val, scores_val, max_fpr=max_fpr)
+    thr = op["threshold"]
+    if not np.isfinite(thr):
+        raise ValueError(
+            f"Could not find finite operating threshold satisfying max_fpr={max_fpr} on validation set"
+        )
+    return float(thr)
+
+
+def evaluate_frozen_threshold(
+    y_test,
+    scores_test,
+    threshold: float,
+) -> dict[str, float]:
+    """Evaluate a pre-selected, frozen threshold on the test set.
+
+    Computes out-of-sample operational metrics without threshold tuning or test-set leakage.
+    """
+    if not np.isfinite(threshold):
+        raise ValueError("threshold must be a finite float")
+
+    y_int = _validate_binary_labels(y_test, "y_test")
+    s_arr = _validate_1d_numeric(scores_test, "scores_test")
+
+    if len(y_int) != len(s_arr):
+        raise ValueError(f"Length mismatch: y_test ({len(y_int)}) vs scores_test ({len(s_arr)})")
+
+    if len(y_int) == 0:
+        return {"recall": 0.0, "fpr": 0.0, "precision": 0.0, "flag_rate": 0.0, "threshold": float(threshold)}
+
+    flags = s_arr >= threshold
+    positives = y_int == 1
+    negatives = y_int == 0
+
+    n_pos = int(positives.sum())
+    n_neg = int(negatives.sum())
+
+    tp = int((flags & positives).sum())
+    fp = int((flags & negatives).sum())
+
+    recall = float(tp / n_pos) if n_pos > 0 else 0.0
+    fpr = float(fp / n_neg) if n_neg > 0 else 0.0
+    precision = float(tp / (tp + fp)) if (tp + fp) > 0 else 0.0
+    flag_rate = float(flags.mean())
+
+    return {
+        "recall": recall,
+        "fpr": fpr,
+        "precision": precision,
+        "flag_rate": flag_rate,
+        "threshold": float(threshold),
+        "tp": tp,
+        "fp": fp,
+        "n_pos": n_pos,
+        "n_neg": n_neg,
+    }
 
 
 def amount_bands(amounts, edges=(0, 50, 250, 1000, np.inf)) -> dict[str, np.ndarray]:

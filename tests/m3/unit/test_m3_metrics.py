@@ -154,7 +154,7 @@ def test_pr_auc_and_lift() -> None:
     y, s, _ = sample()
     assert pr_auc(y, s) > pr_auc(y, RNG.normal(0, 1, len(y)))
     assert lift_over(0.40, 0.52) == pytest.approx(0.30)
-    assert lift_over(0.0, 0.5) == 0.0
+    assert np.isnan(lift_over(0.0, 0.5))
 
 
 def test_pr_auc_exact_values_and_degenerate_cases() -> None:
@@ -182,11 +182,12 @@ def test_lift_over_variations() -> None:
     assert lift_over(0.50, 0.40) == pytest.approx(-0.20)
     # Zero change
     assert lift_over(0.50, 0.50) == 0.0
-    # Negative baseline
-    assert lift_over(-0.1, 0.5) == 0.0
+    # Negative / zero baseline yields NaN (undefined relative lift)
+    assert np.isnan(lift_over(-0.1, 0.5))
+    assert np.isnan(lift_over(0.0, 0.5))
     # NaNs
-    assert lift_over(np.nan, 0.5) == 0.0
-    assert lift_over(0.4, np.nan) == 0.0
+    assert np.isnan(lift_over(np.nan, 0.5))
+    assert np.isnan(lift_over(0.4, np.nan))
 
 
 # ============================================================================
@@ -441,3 +442,44 @@ def test_amount_bands_validation() -> None:
 
     with pytest.raises(ValueError, match="must be a 1D array"):
         amount_bands(np.array([[50.0], [100.0]]))
+
+
+def test_select_deployment_threshold_and_frozen_evaluation() -> None:
+    """Verifies that operating threshold is selected strictly on validation and evaluated frozen on test."""
+    from aegis_ml.evaluation.metrics import (
+        select_deployment_threshold,
+        evaluate_frozen_threshold,
+    )
+
+    # 100 validation samples (90 neg, 10 pos)
+    y_val = np.array([0] * 90 + [1] * 10)
+    # Neg scores: 0.01 .. 0.90, Pos scores: 0.50 .. 0.99
+    scores_val = np.array(
+        [i / 100.0 for i in range(1, 91)] + [0.50 + i * 0.05 for i in range(10)]
+    )
+
+    # max_fpr = 0.01 allows 0 false positives out of 90 negatives (0/90 = 0.00 <= 0.01)
+    thr = select_deployment_threshold(y_val, scores_val, max_fpr=0.01)
+    assert np.isfinite(thr)
+    assert thr >= 0.90  # Must be above highest negative
+
+    # Evaluate frozen threshold on independent test set
+    y_test = np.array([0] * 50 + [1] * 10)
+    scores_test = np.array([0.1] * 50 + [0.95] * 10)
+    eval_res = evaluate_frozen_threshold(y_test, scores_test, threshold=thr)
+
+    assert eval_res["threshold"] == thr
+    assert eval_res["recall"] == 1.0
+    assert eval_res["fpr"] == 0.0
+    assert eval_res["precision"] == 1.0
+    assert eval_res["tp"] == 10
+    assert eval_res["fp"] == 0
+
+    # Test failure on degenerate validation set
+    with pytest.raises(ValueError, match="finite operating threshold"):
+        select_deployment_threshold(np.array([0, 0, 0]), np.array([0.1, 0.2, 0.3]), max_fpr=0.01)
+
+    # Non-finite threshold evaluation fails safely
+    with pytest.raises(ValueError, match="threshold must be a finite float"):
+        evaluate_frozen_threshold(y_test, scores_test, threshold=float("nan"))
+

@@ -17,6 +17,9 @@ GATES: dict[str, tuple[bool, float, str]] = {
 def check_gate(metric: str, value: float) -> tuple[bool, str]:
     if not isinstance(metric, str):
         raise ValueError("metric must be a string")
+    if metric == "lift_over_rules" and (math.isnan(value) or value is None):
+        return False, "lift_over_rules=undefined [objective 5.2 - zero baseline recall] -> FAIL"
+
     if (
         not isinstance(value, (int, float, np.floating, np.integer))
         or isinstance(value, bool)

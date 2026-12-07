@@ -68,7 +68,7 @@ def test_pr_auc_and_lift():
     y, s, _ = sample()
     assert pr_auc(y, s) > pr_auc(y, RNG.normal(0, 1, len(y)))
     assert lift_over(0.40, 0.52) == pytest.approx(0.30)
-    assert lift_over(0.0, 0.5) == 0.0
+    assert np.isnan(lift_over(0.0, 0.5))
 
 
 def test_cost_curve_optimum_is_not_the_midpoint():
@@ -321,6 +321,10 @@ def test_all_exact_gates_threshold_boundaries():
     assert check_gate("lift_over_rules", 0.3000)[0] is True
     assert check_gate("lift_over_rules", 0.3001)[0] is True
     assert check_gate("lift_over_rules", 0.2999)[0] is False
+    # Undefined lift (due to zero baseline recall) fails gracefully
+    ok_nan, msg_nan = check_gate("lift_over_rules", float("nan"))
+    assert ok_nan is False
+    assert "undefined" in msg_nan and "FAIL" in msg_nan
 
     # 3. pr_auc >= 0.60
     assert check_gate("pr_auc", 0.6000)[0] is True
