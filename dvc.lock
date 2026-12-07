@@ -1,0 +1,24 @@
+schema: '2.0'
+stages:
+  prepare_ieee:
+    cmd: PYTHONPATH=ml/src python -m aegis_ml.training.prepare_ieee --raw 
+      data/raw/ieee --out data/processed
+    deps:
+    - path: data/raw/ieee
+      hash: md5
+      md5: 24fc8427d1522f8954f20022aa59f2eb.dir
+      size: 709880747
+      nfiles: 2
+    - path: ml/src/aegis_ml/training/prepare_ieee.py
+      hash: md5
+      md5: ddc2354fed5fc7955d22b552738e2f55
+      size: 11123
+    outs:
+    - path: data/processed/ieee_meta.json
+      hash: md5
+      md5: d4901db47bc16a7e58bfacf7ea83dd1c
+      size: 184
+    - path: data/processed/ieee_transactions.parquet
+      hash: md5
+      md5: b226b44d8bf979dfd64f00dc9cdd9316
+      size: 17224219

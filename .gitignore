@@ -50,3 +50,11 @@ data/raw/paysim/
 data/raw/ieee-cis/
 config/*.secret.yml
 kafka-data/
+
+# ---- Generated M3 artifacts, raw dataset archives & generated reports ----
+artifacts/fraud/
+datasets/*.zip
+reports/m3_fraud.html
+reports/m3_fraud.json
+reports/m3_typologies.html
+reports/m3_typologies.json

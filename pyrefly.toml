@@ -1,0 +1,12 @@
+project-excludes = [
+    "**/.venv/**",
+    "**/.venv-m2/**",
+    "**/__pycache__/**",
+    "**/.pytest_cache/**",
+    "**/.git/**",
+    "**/mlruns/**",
+    "**/artifacts/**",
+    "**/data/**",
+]
+search-path = ["ml/src", "services/ingestion/src", "services/transaction_scorer/src", "."]
+python-interpreter-path = ".venv-m2/bin/python"
